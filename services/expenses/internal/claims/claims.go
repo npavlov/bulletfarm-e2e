@@ -38,6 +38,16 @@ const (
 	StatusRejected Status = "rejected"
 )
 
+// StatusCounts is how many claims one employee has in each status.
+type StatusCounts struct {
+	Pending  int64
+	Approved int64
+	Rejected int64
+}
+
+// Total is the number of claims in all statuses.
+func (c StatusCounts) Total() int64 { return c.Pending + c.Approved + c.Rejected }
+
 // Decision a reviewer can take.
 type Decision string
 

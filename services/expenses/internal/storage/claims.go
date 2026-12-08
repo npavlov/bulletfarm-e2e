@@ -108,6 +108,22 @@ func (s *Claims) ListPending(ctx context.Context, excludeEmployee string, limit 
 		LIMIT $2`, excludeEmployee, limit)
 }
 
+// CountByStatus counts the employee's claims per status. An aggregate without
+// GROUP BY always returns one row, with zeros when there are no claims.
+func (s *Claims) CountByStatus(ctx context.Context, employeeID string) (claims.StatusCounts, error) {
+	var n claims.StatusCounts
+	err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE status = 'pending'),
+		       count(*) FILTER (WHERE status = 'approved'),
+		       count(*) FILTER (WHERE status = 'rejected')
+		FROM expenses.claims
+		WHERE employee_id = $1`, employeeID).Scan(&n.Pending, &n.Approved, &n.Rejected)
+	if err != nil {
+		return claims.StatusCounts{}, fmt.Errorf("count claims by status: %w", err)
+	}
+	return n, nil
+}
+
 func (s *Claims) list(ctx context.Context, sql string, args ...any) ([]claims.Claim, error) {
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {

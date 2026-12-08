@@ -51,6 +51,8 @@ func NewRouter(d Deps) *http.ServeMux {
 	anyone := []string{GroupEmployees, GroupReviewers}
 	mux.Handle("POST /v1/claims", authn.Require(d.Verifier, employees, http.HandlerFunc(a.createClaim)))
 	mux.Handle("GET /v1/claims", authn.Require(d.Verifier, employees, http.HandlerFunc(a.listOwnClaims)))
+	// The literal segment is more specific than {id}, so the mux prefers it.
+	mux.Handle("GET /v1/claims/summary", authn.Require(d.Verifier, employees, http.HandlerFunc(a.summarizeOwnClaims)))
 	mux.Handle("GET /v1/claims/{id}", authn.Require(d.Verifier, anyone, http.HandlerFunc(a.getClaim)))
 	mux.Handle("GET /v1/review/claims", authn.Require(d.Verifier, reviewers, http.HandlerFunc(a.listForReview)))
 	mux.Handle("POST /v1/claims/{id}/decision", authn.Require(d.Verifier, reviewers, http.HandlerFunc(a.decide)))
@@ -96,6 +98,15 @@ func toResponse(c claims.Claim) claimResponse {
 		Description: c.Description, Status: string(c.Status), CreatedAt: c.CreatedAt.UTC(),
 		DecidedBy: c.DecidedBy, DecidedAt: utcPtr(c.DecidedAt),
 	}
+}
+
+// summaryResponse counts the caller's claims by status. No field is omitempty:
+// every key is present, also when it is 0.
+type summaryResponse struct {
+	Pending  int64 `json:"pending"`
+	Approved int64 `json:"approved"`
+	Rejected int64 `json:"rejected"`
+	Total    int64 `json:"total"`
 }
 
 func toList(cs []claims.Claim) map[string][]claimResponse {
@@ -170,6 +181,17 @@ func (a *api) listOwnClaims(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toList(cs))
+}
+
+func (a *api) summarizeOwnClaims(w http.ResponseWriter, r *http.Request) {
+	n, err := a.Claims.SummarizeOwn(r.Context(), viewer(r))
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, summaryResponse{
+		Pending: n.Pending, Approved: n.Approved, Rejected: n.Rejected, Total: n.Total(),
+	})
 }
 
 func (a *api) listForReview(w http.ResponseWriter, r *http.Request) {

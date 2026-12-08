@@ -215,6 +215,44 @@ func TestListQueries(t *testing.T) {
 	}
 }
 
+func TestCountByStatus(t *testing.T) {
+	s := NewClaims(appPool(t))
+	ctx := testCtx(t)
+	emp := "emp-" + uuid.NewString()
+	other := "emp-" + uuid.NewString()
+
+	assertCounts := func(employee string, want claims.StatusCounts) {
+		t.Helper()
+		got, err := s.CountByStatus(ctx, employee)
+		if err != nil || got != want {
+			t.Fatalf("CountByStatus = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	decide := func(c claims.Claim, d claims.Decision) {
+		t.Helper()
+		if _, _, err := s.Decide(ctx, c.ID, "rev-1", d, ""); err != nil {
+			t.Fatalf("decide: %v", err)
+		}
+	}
+
+	// No rows at all still scans as zeros, not as "no rows".
+	assertCounts(emp, claims.StatusCounts{})
+
+	for range 3 {
+		submit(t, s, emp)
+	}
+	for range 2 {
+		decide(submit(t, s, emp), claims.DecisionApproved)
+	}
+	decide(submit(t, s, emp), claims.DecisionRejected)
+	// Another employee's claims must not leak into the counts.
+	submit(t, s, other)
+	decide(submit(t, s, other), claims.DecisionApproved)
+
+	assertCounts(emp, claims.StatusCounts{Pending: 3, Approved: 2, Rejected: 1})
+	assertCounts(other, claims.StatusCounts{Pending: 1, Approved: 1})
+}
+
 func ids(cs []claims.Claim) []uuid.UUID {
 	out := make([]uuid.UUID, len(cs))
 	for i, c := range cs {
