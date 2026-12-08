@@ -1,0 +1,17 @@
+schema = 1
+languages = ["Go", "SQL", "YAML", "Markdown"]
+
+[surfaces]
+expenses = ["services/expenses/**"]
+audit = ["services/audit/**"]
+libs = ["libs/**"]
+contracts = ["contracts/**"]
+tests = ["tests/**"]
+docs = ["docs/**", "README.md"]
+deploy = ["deploy/**", "infra/**"]
+
+[commands]
+build = 'for m in $(go list -m -f "{{.Dir}}"); do (cd "$m" && go build -o /dev/null ./...) || exit 1; done'
+test = "make test"
+lint = "make vet"
+format = "make fmt-check"
