@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"maps"
@@ -20,12 +21,13 @@ import (
 type countingStore struct {
 	claims.Store
 	counts claims.StatusCounts
+	err    error    // returned by CountByStatus together with counts
 	asked  []string // employee IDs CountByStatus was called with
 }
 
 func (s *countingStore) CountByStatus(_ context.Context, employeeID string) (claims.StatusCounts, error) {
 	s.asked = append(s.asked, employeeID)
-	return s.counts, nil
+	return s.counts, s.err
 }
 
 func newCountingAPI(t *testing.T, store *countingStore, v authn.TokenVerifier) *testAPI {
@@ -49,6 +51,19 @@ func TestClaimSummaryCountsTokenSubjectInStore(t *testing.T) {
 	}
 	if !slices.Equal(store.asked, []string{"sub-alice"}) {
 		t.Fatalf("counted for %q, want only sub-alice", store.asked)
+	}
+}
+
+// A count that fails is an error, never numbers: zeros would tell an employee
+// that they have no claims.
+func TestClaimSummaryCountFailure(t *testing.T) {
+	store := &countingStore{err: errors.New("database unavailable")}
+	a := newCountingAPI(t, store, users)
+
+	r := a.do(http.MethodGet, "/v1/claims/summary", "alice", "")
+
+	if r.code != http.StatusInternalServerError || r.body["code"] != "internal" {
+		t.Fatalf("summary: %d %v, want 500 internal", r.code, r.body)
 	}
 }
 
