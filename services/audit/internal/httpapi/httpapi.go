@@ -1,11 +1,14 @@
 // Package httpapi exposes the audit service.
 //
 // Two listeners with different trust:
-//   - public  (reachable through the ingress): decision history, for users in
-//     the reviewers group, authenticated with the same OIDC verifier as expenses.
+//   - public  (reachable through the ingress): decision history, including
+//     withdrawals and their reasons, for users in the reviewers group only,
+//     authenticated with the same OIDC verifier as expenses.
 //   - internal (cluster network only, NetworkPolicy allows only expenses pods):
-//     event ingestion, authenticated with an HMAC signature. A valid user token
-//     is not accepted here, and a signature is not accepted on the public side.
+//     event ingestion (ExpenseDecided and ExpenseWithdrawn), authenticated with
+//     an HMAC signature over the raw body, checked before the body is parsed.
+//     A valid user token is not accepted here, and a signature is not accepted
+//     on the public side.
 package httpapi
 
 import (
@@ -30,9 +33,10 @@ const GroupReviewers = "reviewers"
 
 const maxEventBytes = 64 << 10
 
-// Store is the decision history.
+// Store is the decision history, decisions and withdrawals.
 type Store interface {
 	Record(ctx context.Context, d events.Decision) (bool, error)
+	RecordWithdrawal(ctx context.Context, w events.Withdrawal) (bool, error)
 	ByClaim(ctx context.Context, claimID uuid.UUID) ([]storage.Entry, error)
 }
 
@@ -125,9 +129,20 @@ func NewInternalRouter(d Deps) *http.ServeMux {
 			httpx.WriteProblem(w, r, http.StatusUnprocessableEntity, code, err.Error())
 			return
 		}
-		log = log.With("event_id", ev.EventID, "claim_id", ev.ClaimID, "correlation_id", ev.CorrelationID)
+		eventID, claimID, correlationID := ev.IDs()
+		// Only identifiers and the result are logged: a withdrawal's reason is
+		// untrusted free text.
+		log = log.With("event_id", eventID, "claim_id", claimID, "correlation_id", correlationID)
 
-		inserted, err := d.Store.Record(r.Context(), ev)
+		var inserted bool
+		switch e := ev.(type) {
+		case events.Decision:
+			inserted, err = d.Store.Record(r.Context(), e)
+		case events.Withdrawal:
+			inserted, err = d.Store.RecordWithdrawal(r.Context(), e)
+		default:
+			err = errors.New("unhandled event type")
+		}
 		switch {
 		case errors.Is(err, storage.ErrConflict):
 			d.Metrics.inc("conflict")
@@ -139,12 +154,16 @@ func NewInternalRouter(d Deps) *http.ServeMux {
 			httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "unavailable", "Try again later.")
 		case inserted:
 			d.Metrics.inc("recorded")
-			log.InfoContext(r.Context(), "decision recorded", "decision", ev.Decision)
-			httpx.WriteJSON(w, http.StatusCreated, map[string]string{"event_id": ev.EventID.String(), "status": "recorded"})
+			if dec, ok := ev.(events.Decision); ok {
+				log.InfoContext(r.Context(), "decision recorded", "decision", dec.Decision)
+			} else {
+				log.InfoContext(r.Context(), "withdrawal recorded")
+			}
+			httpx.WriteJSON(w, http.StatusCreated, map[string]string{"event_id": eventID.String(), "status": "recorded"})
 		default:
 			d.Metrics.inc("duplicate")
 			log.InfoContext(r.Context(), "duplicate event acknowledged")
-			httpx.WriteJSON(w, http.StatusOK, map[string]string{"event_id": ev.EventID.String(), "status": "duplicate"})
+			httpx.WriteJSON(w, http.StatusOK, map[string]string{"event_id": eventID.String(), "status": "duplicate"})
 		}
 	})
 	return mux
