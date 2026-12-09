@@ -49,4 +49,4 @@ func Ready(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // RequiredSchemaVersion is the newest migration this build depends on.
-const RequiredSchemaVersion = 4
+const RequiredSchemaVersion = 5
