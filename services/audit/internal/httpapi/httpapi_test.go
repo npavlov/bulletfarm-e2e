@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -31,33 +32,52 @@ func (f fakeVerifier) Verify(_ context.Context, raw string) (authn.Principal, er
 	return authn.Principal{}, authn.ErrInvalidToken
 }
 
+// memStore mirrors storage.Decisions: one row per event ID across both
+// kinds, ErrConflict for a known ID with other content or of the other kind.
 type memStore struct {
 	mu   sync.Mutex
-	rows map[uuid.UUID]events.Decision
+	rows map[uuid.UUID]events.Event
 }
 
-func (m *memStore) Record(_ context.Context, d events.Decision) (bool, error) {
+func (m *memStore) record(ev events.Event) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if prev, ok := m.rows[d.EventID]; ok {
-		if prev.ContentHash() != d.ContentHash() {
+	id, _, _ := ev.IDs()
+	if prev, ok := m.rows[id]; ok {
+		if prev.Type() != ev.Type() || prev.ContentHash() != ev.ContentHash() {
 			return false, storage.ErrConflict
 		}
 		return false, nil
 	}
-	m.rows[d.EventID] = d
+	m.rows[id] = ev
 	return true, nil
+}
+
+func (m *memStore) Record(_ context.Context, d events.Decision) (bool, error) { return m.record(d) }
+
+func (m *memStore) RecordWithdrawal(_ context.Context, w events.Withdrawal) (bool, error) {
+	return m.record(w)
 }
 
 func (m *memStore) ByClaim(_ context.Context, id uuid.UUID) ([]storage.Entry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []storage.Entry{}
-	for _, d := range m.rows {
-		if d.ClaimID == id {
-			out = append(out, storage.Entry{EventID: d.EventID, ClaimID: d.ClaimID, Decision: d.Decision, DecidedBy: d.DecidedBy})
+	for _, ev := range m.rows {
+		switch d := ev.(type) {
+		case events.Decision:
+			if d.ClaimID == id {
+				out = append(out, storage.Entry{EventID: d.EventID, ClaimID: d.ClaimID, Decision: d.Decision, DecidedBy: d.DecidedBy, DecidedAt: d.DecidedAt})
+			}
+		case events.Withdrawal:
+			if d.ClaimID == id {
+				out = append(out, storage.Entry{EventID: d.EventID, ClaimID: d.ClaimID, EmployeeID: d.EmployeeID,
+					AmountCents: d.AmountCents, Currency: d.Currency, Decision: storage.DecisionWithdrawn,
+					DecidedBy: d.WithdrawnBy, DecidedAt: d.WithdrawnAt, CorrelationID: d.CorrelationID, Reason: d.Reason})
+			}
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DecidedAt.Before(out[j].DecidedAt) })
 	return out, nil
 }
 
@@ -65,15 +85,22 @@ var key = []byte(strings.Repeat("s", 32))
 
 func setup(t *testing.T) (public, internal http.Handler, store *memStore) {
 	t.Helper()
-	store = &memStore{rows: map[uuid.UUID]events.Decision{}}
+	return setupWithLog(t, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func setupWithLog(t *testing.T, log *slog.Logger) (public, internal http.Handler, store *memStore) {
+	t.Helper()
+	store = &memStore{rows: map[uuid.UUID]events.Event{}}
 	d := Deps{
 		Store: store,
 		Verifier: fakeVerifier{
 			"rita":  {Subject: "sub-rita", Groups: []string{"employees", "reviewers"}},
 			"alice": {Subject: "sub-alice", Groups: []string{"employees"}},
+			// The owner of the claim in expense-withdrawn.v1.json.
+			"owner": {Subject: ownerSubject, Groups: []string{"employees"}},
 		},
 		Signature: sigauth.Verifier{Keys: map[string][]byte{"k1": key}, MaxSkew: time.Minute},
-		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Log:       log,
 		Metrics:   NewMetrics(prometheus.NewRegistry()),
 	}
 	return NewPublicRouter(d), NewInternalRouter(d), store

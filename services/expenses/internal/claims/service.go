@@ -19,6 +19,13 @@ type Store interface {
 	// Decide locks the claim, applies CheckDecision and, for a new decision,
 	// updates the claim and writes the ExpenseDecided event in one transaction.
 	Decide(ctx context.Context, id uuid.UUID, reviewer string, d Decision, correlationID string) (c Claim, replayed bool, err error)
+	// Withdraw locks the claim, applies CheckWithdrawal and updates the claim
+	// and writes the ExpenseWithdrawn event in one transaction. With a key,
+	// (owner, key) is stored with the withdrawal: a repeat with the same hash
+	// returns the withdrawn claim and replayed=true without writing anything,
+	// a different hash returns ErrIdempotencyKeyReused. An empty key stores
+	// nothing.
+	Withdraw(ctx context.Context, id uuid.UUID, owner, key string, hash [32]byte, reason *string, correlationID string) (c Claim, replayed bool, err error)
 }
 
 // Service applies the claim rules on top of a Store.
@@ -75,4 +82,13 @@ func (s *Service) Decide(ctx context.Context, v Viewer, id uuid.UUID, d Decision
 		return Claim{}, false, &ValidationError{"decision", `must be "approved" or "rejected"`}
 	}
 	return s.store.Decide(ctx, id, v.Subject, d, correlationID)
+}
+
+// Withdraw withdraws the viewer's own pending claim. The reason is validated
+// and the request hashed before the store reads the claim.
+func (s *Service) Withdraw(ctx context.Context, v Viewer, id uuid.UUID, idempotencyKey string, w Withdrawal, correlationID string) (Claim, bool, error) {
+	if err := w.Validate(); err != nil {
+		return Claim{}, false, err
+	}
+	return s.store.Withdraw(ctx, id, v.Subject, idempotencyKey, w.Hash(id), w.Reason, correlationID)
 }

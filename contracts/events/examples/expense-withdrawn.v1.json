@@ -1,0 +1,16 @@
+{
+  "event_id": "019aa0b2-4c3d-7e51-8f60-2a3b4c5d6e70",
+  "event_type": "ExpenseWithdrawn",
+  "schema_version": 1,
+  "occurred_at": "2026-11-21T14:05:00Z",
+  "correlation_id": "7d2e9b4a-3c1f-4e8d-b6a5-9f8e7d6c5b4a",
+  "data": {
+    "claim_id": "019a9f3a-1111-7aaa-8bbb-123456789abf",
+    "employee_id": "a11ce000-0000-4000-8000-000000000001",
+    "amount_cents": 4500,
+    "currency": "EUR",
+    "withdrawn_by": "a11ce000-0000-4000-8000-000000000001",
+    "withdrawn_at": "2026-11-21T14:05:00Z",
+    "reason": "Submitted twice by mistake; the same taxi receipt is on another claim."
+  }
+}

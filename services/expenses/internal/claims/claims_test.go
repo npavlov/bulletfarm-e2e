@@ -137,3 +137,147 @@ func TestNewExpenseDecided(t *testing.T) {
 		t.Error("event built for a pending claim")
 	}
 }
+
+func TestWithdrawalValidate(t *testing.T) {
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name   string
+		reason *string
+		valid  bool
+	}{
+		{"no reason", nil, true},
+		{"reason", str("Submitted twice by mistake"), true},
+		{"unicode", str("Дубликат, такси уже в другом отчёте"), true},
+		{"max length", str(strings.Repeat("x", MaxWithdrawalReasonRunes)), true},
+		{"max length in runes", str(strings.Repeat("я", MaxWithdrawalReasonRunes)), true},
+		{"too long", str(strings.Repeat("x", MaxWithdrawalReasonRunes+1)), false},
+		{"too long in runes", str(strings.Repeat("я", MaxWithdrawalReasonRunes+1)), false},
+		{"empty", str(""), false},
+		{"blank", str(" \t "), false},
+		{"newline", str("Wrong\ntrip"), false},
+		{"tab inside", str("Wrong\ttrip"), false},
+		{"nul byte", str("Wrong\x00"), false},
+		{"escape sequence", str("\x1b[31mred"), false},
+		{"C1 control", str("Wrong\u0085trip"), false},
+		{"invalid utf8", str("\xff"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Withdrawal{Reason: tc.reason}.Validate()
+			if tc.valid {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) || ve.Field != "reason" || !strings.HasPrefix(err.Error(), "reason: ") {
+				t.Fatalf("err = %v, want validation error on reason", err)
+			}
+			// The message is returned to the client and may be logged: it
+			// must not carry the submitted text.
+			if tc.reason != nil && *tc.reason != "" && strings.TrimSpace(*tc.reason) != "" && strings.Contains(err.Error(), *tc.reason) {
+				t.Fatalf("message echoes the reason: %v", err)
+			}
+		})
+	}
+}
+
+func TestWithdrawalHash(t *testing.T) {
+	str := func(s string) *string { return &s }
+	id, other := uuid.New(), uuid.New()
+	a := Withdrawal{Reason: str("Duplicate")}.Hash(id)
+	if a != (Withdrawal{Reason: str("Duplicate")}).Hash(id) {
+		t.Fatal("same request, different hash")
+	}
+	distinct := map[[32]byte]string{a: "reason"}
+	for name, h := range map[string][32]byte{
+		"other claim":  Withdrawal{Reason: str("Duplicate")}.Hash(other),
+		"other reason": Withdrawal{Reason: str("Duplicate ")}.Hash(id),
+		"no reason":    Withdrawal{}.Hash(id),
+		// The submission hash space never meets the withdrawal one.
+		"submission": NewClaim{AmountCents: 1200, Description: "Duplicate"}.Hash(),
+	} {
+		if prev, ok := distinct[h]; ok {
+			t.Fatalf("%s hashes like %s", name, prev)
+		}
+		distinct[h] = name
+	}
+}
+
+func TestCheckWithdrawal(t *testing.T) {
+	rita := "rita"
+	now := time.Now()
+	cases := []struct {
+		name  string
+		c     Claim
+		owner string
+		want  error
+	}{
+		{"owner, pending", Claim{EmployeeID: "alice", Status: StatusPending}, "alice", nil},
+		{"owner, approved", Claim{EmployeeID: "alice", Status: StatusApproved, DecidedBy: &rita, DecidedAt: &now}, "alice", ErrAlreadyDecided},
+		{"owner, rejected", Claim{EmployeeID: "alice", Status: StatusRejected, DecidedBy: &rita, DecidedAt: &now}, "alice", ErrAlreadyDecided},
+		{"owner, withdrawn", Claim{EmployeeID: "alice", Status: StatusWithdrawn, WithdrawnAt: &now}, "alice", ErrAlreadyWithdrawn},
+		// A stranger learns nothing about the status.
+		{"stranger, pending", Claim{EmployeeID: "alice", Status: StatusPending}, "bob", ErrNotFound},
+		{"stranger, approved", Claim{EmployeeID: "alice", Status: StatusApproved, DecidedBy: &rita, DecidedAt: &now}, "bob", ErrNotFound},
+		{"stranger, rejected", Claim{EmployeeID: "alice", Status: StatusRejected, DecidedBy: &rita, DecidedAt: &now}, "bob", ErrNotFound},
+		{"stranger, withdrawn", Claim{EmployeeID: "alice", Status: StatusWithdrawn, WithdrawnAt: &now}, "bob", ErrNotFound},
+		{"reviewer of the claim", Claim{EmployeeID: "alice", Status: StatusPending}, "rita", ErrNotFound},
+		{"empty subject", Claim{EmployeeID: "alice", Status: StatusPending}, "", ErrNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CheckWithdrawal(tc.c, tc.owner); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckDecisionOnWithdrawnClaim(t *testing.T) {
+	now := time.Now()
+	withdrawn := Claim{EmployeeID: "alice", Status: StatusWithdrawn, WithdrawnAt: &now}
+	for _, d := range []Decision{DecisionApproved, DecisionRejected} {
+		if replay, err := CheckDecision(withdrawn, "rita", d); !errors.Is(err, ErrAlreadyWithdrawn) || replay {
+			t.Fatalf("%s: got (%v, %v), want ErrAlreadyWithdrawn", d, replay, err)
+		}
+	}
+	// The four-eyes check still comes first.
+	if _, err := CheckDecision(withdrawn, "alice", DecisionApproved); !errors.Is(err, ErrSelfDecision) {
+		t.Fatalf("owner decides own withdrawn claim: %v", err)
+	}
+}
+
+func TestNewExpenseWithdrawn(t *testing.T) {
+	reason := "Duplicate"
+	at := time.Date(2026, 11, 21, 15, 5, 0, 0, time.FixedZone("CET", 3600))
+	c := Claim{ID: uuid.New(), EmployeeID: "alice", AmountCents: 4500, Description: "Taxi", Status: StatusWithdrawn,
+		WithdrawnAt: &at, WithdrawalReason: &reason}
+
+	e, err := NewExpenseWithdrawn(c, "req-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.EventType != EventTypeExpenseWithdrawn || e.SchemaVersion != 1 || e.EventID.Version() != 7 || e.CorrelationID != "req-1" {
+		t.Fatalf("bad envelope %+v", e)
+	}
+	d := e.Data
+	if d.ClaimID != c.ID || d.EmployeeID != "alice" || d.WithdrawnBy != "alice" || d.AmountCents != 4500 || d.Currency != "EUR" ||
+		d.Reason == nil || *d.Reason != reason {
+		t.Fatalf("bad data %+v", d)
+	}
+	if !e.OccurredAt.Equal(at) || e.OccurredAt.Location() != time.UTC || d.WithdrawnAt.Location() != time.UTC {
+		t.Error("times must be the withdrawal time in UTC")
+	}
+
+	for name, bad := range map[string]Claim{
+		"pending":          {Status: StatusPending},
+		"approved":         {Status: StatusApproved, WithdrawnAt: &at},
+		"no withdrawal at": {Status: StatusWithdrawn},
+	} {
+		if _, err := NewExpenseWithdrawn(bad, ""); err == nil {
+			t.Errorf("event built for a %s claim", name)
+		}
+	}
+}
