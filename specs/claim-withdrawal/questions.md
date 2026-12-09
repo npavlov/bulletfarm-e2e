@@ -44,7 +44,7 @@ Why it matters: It decides whether the endpoint rejects a request without the he
 
 Default: Key-based, like POST /v1/claims, but optional. When the header is sent it must match the existing format (otherwise 400 idempotency_key_invalid) and is stored with the withdrawal, scoped to the caller. The same key for the same claim and reason returns 200 with the claim and Idempotent-Replayed: true, and no second event. The same key with a different claim or reason returns 422 idempotency_key_reused. A repeat without the header, or with another key, returns 409.
 
-Answer: awaiting the operator.
+Answer (accepted default): Key-based, like POST /v1/claims, but optional. When the header is sent it must match the existing format (otherwise 400 idempotency_key_invalid) and is stored with the withdrawal, scoped to the caller. The same key for the same claim and reason returns 200 with the claim and Idempotent-Replayed: true, and no second event. The same key with a different claim or reason returns 422 idempotency_key_reused. A repeat without the header, or with another key, returns 409.
 
 ## q2. Criterion 4 asks for 400 when the reason is longer than 500 characters. The existing API answers field rule violations with 422 validation_failed (for example a description over 500 characters) and keeps 400 for malformed bodies and bad headers. Which status should an over-long reason return?
 
@@ -52,7 +52,7 @@ Why it matters: It changes the handler's error mapping, the rows added to contra
 
 Default: 400, as the spec states, with code validation_failed and a detail that names the reason field. contracts/http/errors.md will say that the withdraw endpoint returns this code with 400, while claim submission keeps 422.
 
-Answer: awaiting the operator.
+Answer: Follow the existing API convention: an over-long reason returns 422 validation_failed naming the reason field, like other field rule violations; 400 stays for malformed bodies and bad headers. Treat criterion 4's 400 as a mistake in the spec.
 
 ## q3. How should the withdrawal appear in the response of GET /v1/audit/claims/{id}/decisions? Today each entry has decision (approved or rejected), decided_by and decided_at. The withdrawal can be one more entry of the same decisions array that reuses those fields, or an entry with its own fields (for example withdrawn_by and withdrawn_at), or a separate array.
 
@@ -60,4 +60,4 @@ Why it matters: It is a public contract that existing readers of the trail parse
 
 Default: One more entry in the existing decisions array, in time order: decision is "withdrawn", decided_by is the owner's subject, decided_at is the time of the withdrawal, and an optional reason field carries the reason (omitted when none was given). The other fields keep their meaning. The decision enum in the audit contract gains the value withdrawn.
 
-Answer: awaiting the operator.
+Answer (accepted default): One more entry in the existing decisions array, in time order: decision is "withdrawn", decided_by is the owner's subject, decided_at is the time of the withdrawal, and an optional reason field carries the reason (omitted when none was given). The other fields keep their meaning. The decision enum in the audit contract gains the value withdrawn.
