@@ -16,6 +16,9 @@ type Store interface {
 	Get(ctx context.Context, id uuid.UUID) (Claim, error)
 	ListByEmployee(ctx context.Context, employeeID string, limit int) ([]Claim, error)
 	ListPending(ctx context.Context, excludeEmployee string, limit int) ([]Claim, error)
+	// CountByStatus counts all of the employee's claims per status; a status
+	// without claims counts 0.
+	CountByStatus(ctx context.Context, employeeID string) (StatusCounts, error)
 	// Decide locks the claim, applies CheckDecision and, for a new decision,
 	// updates the claim and writes the ExpenseDecided event in one transaction.
 	Decide(ctx context.Context, id uuid.UUID, reviewer string, d Decision, correlationID string) (c Claim, replayed bool, err error)
@@ -56,6 +59,11 @@ func (s *Service) Get(ctx context.Context, v Viewer, id uuid.UUID) (Claim, error
 // ListOwn returns the viewer's own claims, newest first.
 func (s *Service) ListOwn(ctx context.Context, v Viewer, limit int) ([]Claim, error) {
 	return s.store.ListByEmployee(ctx, v.Subject, limit)
+}
+
+// SummarizeOwn counts the viewer's own claims by status.
+func (s *Service) SummarizeOwn(ctx context.Context, v Viewer) (StatusCounts, error) {
+	return s.store.CountByStatus(ctx, v.Subject)
 }
 
 // ListForReview returns pending claims the reviewer may decide (not their own).

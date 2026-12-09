@@ -98,6 +98,26 @@ func (m *memStore) ListPending(_ context.Context, exclude string, limit int) ([]
 	return m.filter(func(c claims.Claim) bool { return c.Status == claims.StatusPending && c.EmployeeID != exclude }, limit), nil
 }
 
+func (m *memStore) CountByStatus(_ context.Context, emp string) (claims.StatusCounts, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n claims.StatusCounts
+	for _, c := range m.claims {
+		if c.EmployeeID != emp {
+			continue
+		}
+		switch c.Status {
+		case claims.StatusPending:
+			n.Pending++
+		case claims.StatusApproved:
+			n.Approved++
+		case claims.StatusRejected:
+			n.Rejected++
+		}
+	}
+	return n, nil
+}
+
 func (m *memStore) filter(keep func(claims.Claim) bool, limit int) []claims.Claim {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -360,6 +380,67 @@ func TestReviewQueue(t *testing.T) {
 	}
 }
 
+// wantSummary asserts the whole summary body, so a missing or extra key fails.
+func (a *testAPI) wantSummary(user string, pending, approved, rejected int) {
+	a.t.Helper()
+	r := a.do(http.MethodGet, "/v1/claims/summary", user, "")
+	want := map[string]any{
+		"pending": float64(pending), "approved": float64(approved), "rejected": float64(rejected),
+		"total": float64(pending + approved + rejected),
+	}
+	if r.code != http.StatusOK || !maps.Equal(r.body, want) {
+		a.t.Fatalf("summary as %s: %d %v, want 200 %v", user, r.code, r.body, want)
+	}
+}
+
+func TestClaimSummary(t *testing.T) {
+	a := newTestAPI(t)
+	// submitDecided submits claims as user and has Victor decide each of them.
+	submitDecided := func(user, decision string, count int) {
+		t.Helper()
+		for range count {
+			id := a.mustSubmit(user)
+			r := a.do(http.MethodPost, "/v1/claims/"+id+"/decision", "victor", `{"decision":"`+decision+`"}`)
+			if r.code != http.StatusOK {
+				t.Fatalf("decide %s: %d %v", id, r.code, r.body)
+			}
+		}
+	}
+
+	// No claims: every status key is present and zero.
+	a.wantSummary("alice", 0, 0, 0)
+
+	// Bob's claims in every status never count for Alice.
+	a.mustSubmit("bob")
+	submitDecided("bob", "approved", 1)
+	submitDecided("bob", "rejected", 1)
+	a.wantSummary("alice", 0, 0, 0)
+
+	// A different number per status, so that swapped fields are caught.
+	for range 3 {
+		a.mustSubmit("alice")
+	}
+	submitDecided("alice", "approved", 2)
+	submitDecided("alice", "rejected", 1)
+	a.wantSummary("alice", 3, 2, 1)
+	a.wantSummary("bob", 1, 1, 1)
+
+	// A reviewer who is also an employee gets only their own counts.
+	a.wantSummary("rita", 0, 0, 0)
+	a.mustSubmit("rita")
+	a.wantSummary("rita", 1, 0, 0)
+}
+
+// TestClaimSummaryIsNotPaged guards against counting a listed page of claims,
+// which would stop at the list limit.
+func TestClaimSummaryIsNotPaged(t *testing.T) {
+	a := newTestAPI(t)
+	for range claims.MaxListLimit + 1 {
+		a.mustSubmit("alice")
+	}
+	a.wantSummary("alice", claims.MaxListLimit+1, 0, 0)
+}
+
 // TestAuthorizationMatrix checks every route against every kind of caller.
 func TestAuthorizationMatrix(t *testing.T) {
 	a := newTestAPI(t)
@@ -369,6 +450,7 @@ func TestAuthorizationMatrix(t *testing.T) {
 	routes := map[string]route{
 		"submit":  {http.MethodPost, "/v1/claims", submit},
 		"list":    {http.MethodGet, "/v1/claims", ""},
+		"summary": {http.MethodGet, "/v1/claims/summary", ""},
 		"get":     {http.MethodGet, "/v1/claims/" + id, ""},
 		"queue":   {http.MethodGet, "/v1/review/claims", ""},
 		"decide":  {http.MethodPost, "/v1/claims/" + id + "/decision", `{"decision":"rejected"}`},
@@ -376,12 +458,12 @@ func TestAuthorizationMatrix(t *testing.T) {
 	}
 	// Expected status per caller; "invalid" is a token that fails verification.
 	expect := map[string]map[string]int{
-		"":        {"submit": 401, "list": 401, "get": 401, "queue": 401, "decide": 401, "unknown": 404},
-		"invalid": {"submit": 401, "list": 401, "get": 401, "queue": 401, "decide": 401, "unknown": 404},
-		"nobody":  {"submit": 403, "list": 403, "get": 403, "queue": 403, "decide": 403, "unknown": 404},
-		"bob":     {"submit": 201, "list": 200, "get": 404, "queue": 403, "decide": 403, "unknown": 404},
-		"alice":   {"submit": 201, "list": 200, "get": 200, "queue": 403, "decide": 403, "unknown": 404},
-		"victor":  {"submit": 403, "list": 403, "get": 200, "queue": 200, "decide": 200, "unknown": 404},
+		"":        {"submit": 401, "list": 401, "summary": 401, "get": 401, "queue": 401, "decide": 401, "unknown": 404},
+		"invalid": {"submit": 401, "list": 401, "summary": 401, "get": 401, "queue": 401, "decide": 401, "unknown": 404},
+		"nobody":  {"submit": 403, "list": 403, "summary": 403, "get": 403, "queue": 403, "decide": 403, "unknown": 404},
+		"bob":     {"submit": 201, "list": 200, "summary": 200, "get": 404, "queue": 403, "decide": 403, "unknown": 404},
+		"alice":   {"submit": 201, "list": 200, "summary": 200, "get": 200, "queue": 403, "decide": 403, "unknown": 404},
+		"victor":  {"submit": 403, "list": 403, "summary": 403, "get": 200, "queue": 200, "decide": 200, "unknown": 404},
 	}
 	for caller, byRoute := range expect {
 		for name, want := range byRoute {
