@@ -13,7 +13,8 @@ info:
       outbox worker. User tokens are not accepted there; signatures are not
       accepted on the public listener.
 
-    The event body is defined in ../events/expense-decided.v1.schema.json.
+    The event body is one of ../events/expense-decided.v1.schema.json and
+    ../events/expense-withdrawn.v1.schema.json, told apart by `event_type`.
 servers:
   - url: http://127.0.0.1:30081
     description: local stand, public listener (port-forward)
@@ -29,6 +30,12 @@ paths:
         Empty while the event is still on its way from the outbox (eventual
         consistency); not 404, because audit cannot tell an undecided claim
         from one whose event is delayed.
+
+        A withdrawal by the claim's owner appears as an entry of the same
+        `decisions` array, in time order, with `decision: withdrawn`,
+        `decided_by` the owner's subject, `decided_at` the time of the
+        withdrawal and `reason` when the owner gave one. A claim has one
+        decision or one withdrawal, never both.
       security: [{bearer: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -52,9 +59,10 @@ paths:
                         employee_id: {type: string}
                         amount_cents: {type: integer}
                         currency: {type: string}
-                        decision: {type: string, enum: [approved, rejected]}
-                        decided_by: {type: string}
-                        decided_at: {type: string, format: date-time}
+                        decision: {type: string, enum: [approved, rejected, withdrawn]}
+                        decided_by: {type: string, description: "Reviewer's subject; for withdrawn, the owner's subject"}
+                        decided_at: {type: string, format: date-time, description: "Time of the decision or withdrawal"}
+                        reason: {type: string, description: "Withdrawals only: the owner's reason, 1 to 500 characters; omitted when none was given"}
                         recorded_at: {type: string, format: date-time}
                         correlation_id: {type: string}
         "401": {description: "Missing or invalid token"}
@@ -62,7 +70,7 @@ paths:
   /internal/v1/events:
     post:
       operationId: ingestEvent
-      summary: "Ingest an ExpenseDecided event (internal listener only)"
+      summary: "Ingest an ExpenseDecided or ExpenseWithdrawn event (internal listener only)"
       servers:
         - url: http://audit-internal:8081
           description: cluster-internal only
@@ -71,12 +79,15 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: "../events/expense-decided.v1.schema.json"}
+            schema:
+              oneOf:
+                - {$ref: "../events/expense-decided.v1.schema.json"}
+                - {$ref: "../events/expense-withdrawn.v1.schema.json"}
       responses:
         "201": {description: "Recorded"}
         "200": {description: "Duplicate of a recorded event (safe redelivery)"}
         "401": {description: "Missing or invalid signature"}
-        "409": {description: "Same event_id, different content"}
+        "409": {description: "Same event_id, different content (including an event_id recorded as the other event type)"}
         "413": {description: "Larger than 64 KiB"}
         "422": {description: "Invalid event or unsupported schema_version"}
         "503": {description: "Database unavailable; the sender retries"}
