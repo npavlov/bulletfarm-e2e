@@ -2,7 +2,8 @@
 # Integration tests against a throwaway PostgreSQL, set up like production:
 #   1. start a clean container
 #   2. create roles and schemas with deploy/k8s/base/db/bootstrap.sql (as superuser)
-#   3. apply each service's migrations as that service's migrator role
+#   3. apply each service's migrations as that service's migrator role, then
+#      roll the newest one back and apply it again, so its Down is tested too
 #   4. run each module's tests tagged "integration" as the runtime role
 # The container is removed afterwards, also on failure (KEEP_DB=1 keeps it).
 set -euo pipefail
@@ -54,7 +55,10 @@ docker exec -i "$container" psql -q -U postgres -d "$db" --single-transaction -v
 
 for s in "${services[@]}"; do
   [[ -d "$root/services/$s/cmd/migrate" ]] || continue
-  (cd "$root/services/$s" && DATABASE_URL="$(url "${s}_migrator" "$(pw "${s}_migrator")")" go run ./cmd/migrate up)
+  for direction in up down up; do
+    echo "== migrate $direction: $s"
+    (cd "$root/services/$s" && DATABASE_URL="$(url "${s}_migrator" "$(pw "${s}_migrator")")" go run ./cmd/migrate "$direction")
+  done
 done
 
 for s in "${services[@]}"; do
@@ -62,6 +66,7 @@ for s in "${services[@]}"; do
   echo "== integration tests: $s"
   (cd "$root/services/$s" && \
     TEST_DATABASE_URL="$(url "${s}_app" "$(pw "${s}_app")")" \
+    TEST_MIGRATOR_URL="$(url "${s}_migrator" "$(pw "${s}_migrator")")" \
     TEST_SUPERUSER_URL="$(url postgres "$su_pw")" \
     go test -tags integration -count=1 -race ${GOTEST_FLAGS:-} ./...)
 done

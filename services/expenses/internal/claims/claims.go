@@ -25,17 +25,23 @@ const Currency = "EUR"
 const (
 	MaxAmountCents      = 10_000_000 // 100,000.00 EUR
 	MaxDescriptionRunes = 500
-	MaxListLimit        = 100
-	DefaultListLimit    = 50
+	// MaxWithdrawalReasonRunes bounds the optional reason of a withdrawal
+	// (migration 005 and contracts/events/expense-withdrawn.v1.schema.json).
+	MaxWithdrawalReasonRunes = 500
+	MaxListLimit             = 100
+	DefaultListLimit         = 50
 )
 
-// Status of a claim. Allowed transitions: pending → approved, pending → rejected.
+// Status of a claim. Allowed transitions: pending → approved, pending →
+// rejected (a reviewer's decision) and pending → withdrawn (the owner). Every
+// status other than pending is final.
 type Status string
 
 const (
-	StatusPending  Status = "pending"
-	StatusApproved Status = "approved"
-	StatusRejected Status = "rejected"
+	StatusPending   Status = "pending"
+	StatusApproved  Status = "approved"
+	StatusRejected  Status = "rejected"
+	StatusWithdrawn Status = "withdrawn"
 )
 
 // Decision a reviewer can take.
@@ -59,6 +65,9 @@ type Claim struct {
 	CreatedAt   time.Time
 	DecidedBy   *string
 	DecidedAt   *time.Time
+	// Set together when the owner withdrew the claim; the reason is optional.
+	WithdrawnAt      *time.Time
+	WithdrawalReason *string
 }
 
 // Errors returned by the rules; the HTTP layer maps them to status codes.
@@ -66,6 +75,7 @@ var (
 	ErrNotFound             = errors.New("claim not found")
 	ErrSelfDecision         = errors.New("reviewers cannot decide their own claims")
 	ErrAlreadyDecided       = errors.New("claim already decided")
+	ErrAlreadyWithdrawn     = errors.New("claim already withdrawn")
 	ErrIdempotencyKeyReused = errors.New("idempotency key reused with a different request")
 )
 
@@ -92,18 +102,26 @@ func (n NewClaim) Validate() error {
 	if n.AmountCents > MaxAmountCents {
 		return &ValidationError{"amount_cents", fmt.Sprintf("must not exceed %d", MaxAmountCents)}
 	}
-	if !utf8.ValidString(n.Description) {
-		return &ValidationError{"description", "must be valid UTF-8"}
+	return validateText("description", n.Description, MaxDescriptionRunes)
+}
+
+// validateText applies the rules for user text that reviewers read later:
+// valid UTF-8, not blank, at most maxRunes characters and no control
+// characters. Messages name the field and never echo the value, because
+// callers write them to responses and logs.
+func validateText(field, s string, maxRunes int) error {
+	if !utf8.ValidString(s) {
+		return &ValidationError{field, "must be valid UTF-8"}
 	}
-	if strings.TrimSpace(n.Description) == "" {
-		return &ValidationError{"description", "must not be blank"}
+	if strings.TrimSpace(s) == "" {
+		return &ValidationError{field, "must not be blank"}
 	}
-	if utf8.RuneCountInString(n.Description) > MaxDescriptionRunes {
-		return &ValidationError{"description", fmt.Sprintf("must be at most %d characters", MaxDescriptionRunes)}
+	if utf8.RuneCountInString(s) > maxRunes {
+		return &ValidationError{field, fmt.Sprintf("must be at most %d characters", maxRunes)}
 	}
-	for _, r := range n.Description {
+	for _, r := range s {
 		if unicode.IsControl(r) {
-			return &ValidationError{"description", "must not contain control characters"}
+			return &ValidationError{field, "must not contain control characters"}
 		}
 	}
 	return nil
@@ -117,6 +135,39 @@ func (n NewClaim) Hash() [32]byte {
 	h.Write(strconv.AppendInt(nil, n.AmountCents, 10))
 	h.Write([]byte{0})
 	h.Write([]byte(n.Description))
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// Withdrawal is the owner's request to withdraw a pending claim. A nil Reason
+// means no reason was given.
+type Withdrawal struct {
+	Reason *string
+}
+
+// Validate checks the optional reason with the rules of a claim description:
+// it is free text that ends up in the audit trail reviewers read.
+func (w Withdrawal) Validate() error {
+	if w.Reason == nil {
+		return nil
+	}
+	return validateText("reason", *w.Reason, MaxWithdrawalReasonRunes)
+}
+
+// Hash identifies a withdrawal request for idempotency. Its input starts with
+// the literal "withdraw", while NewClaim.Hash starts with a digit, so a key
+// used for a submission never matches a withdrawal, and the reverse. NUL
+// separates the parts; it cannot occur in a valid reason.
+func (w Withdrawal) Hash(claimID uuid.UUID) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("withdraw"))
+	h.Write([]byte{0})
+	h.Write([]byte(claimID.String()))
+	if w.Reason != nil {
+		h.Write([]byte{0})
+		h.Write([]byte(*w.Reason))
+	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
@@ -150,10 +201,31 @@ func CheckDecision(c Claim, reviewer string, d Decision) (replay bool, err error
 	if c.Status == StatusPending {
 		return false, nil
 	}
+	if c.Status == StatusWithdrawn {
+		return false, ErrAlreadyWithdrawn
+	}
 	if c.DecidedBy != nil && *c.DecidedBy == reviewer && string(c.Status) == string(d) {
 		return true, nil
 	}
 	return false, ErrAlreadyDecided
+}
+
+// CheckWithdrawal applies the withdrawal rules to the current state of a
+// claim, read under a row lock. Ownership is checked first, so a caller who
+// does not own the claim gets ErrNotFound whatever its status and learns
+// nothing about it.
+func CheckWithdrawal(c Claim, owner string) error {
+	if c.EmployeeID != owner {
+		return ErrNotFound
+	}
+	switch c.Status {
+	case StatusPending:
+		return nil
+	case StatusWithdrawn:
+		return ErrAlreadyWithdrawn
+	default:
+		return ErrAlreadyDecided
+	}
 }
 
 // EventTypeExpenseDecided is the outbox event type for decisions.
@@ -204,6 +276,60 @@ func NewExpenseDecided(c Claim, correlationID string) (ExpenseDecidedV1, error) 
 			Decision:    Decision(c.Status),
 			DecidedBy:   *c.DecidedBy,
 			DecidedAt:   c.DecidedAt.UTC(),
+		},
+	}, nil
+}
+
+// EventTypeExpenseWithdrawn is the outbox event type for withdrawals.
+const EventTypeExpenseWithdrawn = "ExpenseWithdrawn"
+
+// ExpenseWithdrawnV1 is the event contract
+// (contracts/events/expense-withdrawn.v1.schema.json).
+type ExpenseWithdrawnV1 struct {
+	EventID       uuid.UUID            `json:"event_id"`
+	EventType     string               `json:"event_type"`
+	SchemaVersion int                  `json:"schema_version"`
+	OccurredAt    time.Time            `json:"occurred_at"`
+	CorrelationID string               `json:"correlation_id,omitempty"`
+	Data          ExpenseWithdrawnData `json:"data"`
+}
+
+// ExpenseWithdrawnData is the business content of the event. Like
+// ExpenseDecidedData it carries the amount and not the claim description.
+type ExpenseWithdrawnData struct {
+	ClaimID     uuid.UUID `json:"claim_id"`
+	EmployeeID  string    `json:"employee_id"`
+	AmountCents int64     `json:"amount_cents"`
+	Currency    string    `json:"currency"`
+	WithdrawnBy string    `json:"withdrawn_by"`
+	WithdrawnAt time.Time `json:"withdrawn_at"`
+	Reason      *string   `json:"reason,omitempty"`
+}
+
+// NewExpenseWithdrawn builds the event for a freshly withdrawn claim. Only the
+// owner withdraws, so withdrawn_by is the owner's subject.
+func NewExpenseWithdrawn(c Claim, correlationID string) (ExpenseWithdrawnV1, error) {
+	if c.Status != StatusWithdrawn || c.WithdrawnAt == nil {
+		return ExpenseWithdrawnV1{}, errors.New("claims: claim is not withdrawn")
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return ExpenseWithdrawnV1{}, err
+	}
+	return ExpenseWithdrawnV1{
+		EventID:       id,
+		EventType:     EventTypeExpenseWithdrawn,
+		SchemaVersion: 1,
+		OccurredAt:    c.WithdrawnAt.UTC(),
+		CorrelationID: correlationID,
+		Data: ExpenseWithdrawnData{
+			ClaimID:     c.ID,
+			EmployeeID:  c.EmployeeID,
+			AmountCents: c.AmountCents,
+			Currency:    Currency,
+			WithdrawnBy: c.EmployeeID,
+			WithdrawnAt: c.WithdrawnAt.UTC(),
+			Reason:      c.WithdrawalReason,
 		},
 	}, nil
 }

@@ -66,18 +66,10 @@ mkdir -p "$gen"
   for t in "${tags[@]}"; do echo "  - {name: expense-platform/${t%%=*}, newTag: ${t#*=}}"; done
 } > "$gen/kustomization.yaml"
 
-step "Apply"
-# Jobs are immutable; delete finished setup jobs so they run again.
-k delete job -l expense-platform/job=setup --ignore-not-found >/dev/null
-kubectl --context "$CTX" apply -k "$gen" | grep -v unchanged || true
+apply_release "$gen" 180s
 
-step "Wait for database setup"
-k rollout status statefulset/postgres --timeout=180s
-k wait --for=condition=complete job/db-bootstrap --timeout=180s
-k wait --for=condition=complete job/expenses-migrate job/audit-migrate --timeout=180s
-
-step "Wait for services"
-for d in devidp audit expenses; do k rollout status "deployment/$d" --timeout=180s; done
+step "Wait for the local-only services"
+k rollout status deployment/devidp --timeout=180s
 [[ "$overlay" == local-observability ]] && k rollout status deployment/prometheus --timeout=180s
 
 step "Port-forwards (127.0.0.1 only)"

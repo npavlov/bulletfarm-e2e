@@ -125,8 +125,9 @@ paths:
         Decided once. Concurrent decisions are serialized on the claim row;
         exactly one wins. The same reviewer repeating the same decision gets
         `200` with `Idempotent-Replayed: true` (safe retry after a timeout);
-        any other second decision is `409 already_decided`. Deciding one's own
-        claim is `403 self_decision_forbidden`.
+        any other second decision is `409 already_decided`. A claim its owner
+        has withdrawn is `409 already_withdrawn`. Deciding one's own claim is
+        `403 self_decision_forbidden`.
 
         The decision and its `ExpenseDecided` event are committed in one
         transaction; the event reaches the audit history asynchronously.
@@ -155,6 +156,66 @@ paths:
         "404": {$ref: "#/components/responses/Problem"}
         "409": {$ref: "#/components/responses/Problem"}
         "422": {$ref: "#/components/responses/Problem"}
+  /v1/claims/{id}/withdraw:
+    post:
+      operationId: withdrawClaim
+      summary: "Withdraw the caller's own pending claim (group employees)"
+      description: |
+        Moves the caller's own `pending` claim to the final status `withdrawn`
+        and stores the optional reason. A withdrawn claim cannot be decided,
+        withdrawn again or edited; it leaves the review queue but stays in the
+        owner's list and detail.
+
+        * Another employee's claim answers `404 not_found`, exactly like a
+          missing one, whatever its status.
+        * An approved or rejected claim is `409 already_decided`; an already
+          withdrawn claim is `409 already_withdrawn`.
+        * A reason that is blank, longer than 500 characters or contains a
+          control character is `422 validation_failed` with a `detail` that
+          names `reason`. Unknown body fields are `400 malformed_body`.
+
+        The body is optional. An empty body (`Content-Length: 0`, no
+        `Content-Type` needed), `{}` and `{"reason": null}` all mean no reason.
+
+        `Idempotency-Key` is optional and scoped to the caller, sharing one
+        namespace with claim submission:
+
+        * same key, same claim and reason: the original claim is returned
+          (`200`, `Idempotent-Replayed: true`) and no second event is published;
+        * same key, different claim or reason (or a key used to submit a
+          claim): `422 idempotency_key_reused`;
+        * a repeat without the key, or with another key: `409 already_withdrawn`.
+
+        The withdrawal and its `ExpenseWithdrawn` event are committed in one
+        transaction under the same row lock as decisions, so a withdrawal
+        racing a decision leaves exactly one of them applied. The event
+        reaches the audit history asynchronously.
+      parameters:
+        - $ref: "#/components/parameters/ClaimID"
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+        - $ref: "#/components/parameters/RequestID"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Withdrawal"}
+            example: {reason: Submitted twice by mistake}
+      responses:
+        "200":
+          description: Withdrawn (or replayed)
+          headers:
+            Idempotent-Replayed: {schema: {type: string, enum: ["true"]}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Claim"}
+        "400": {$ref: "#/components/responses/Problem"}
+        "401": {$ref: "#/components/responses/Problem"}
+        "403": {$ref: "#/components/responses/Problem"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+        "413": {$ref: "#/components/responses/Problem"}
+        "415": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
 components:
   securitySchemes:
     bearer:
@@ -168,6 +229,12 @@ components:
       required: true
       schema: {type: string, pattern: "^[A-Za-z0-9._:-]{8,128}$"}
       description: Unique per claim the client intends to submit; reuse it for every retry.
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: {type: string, pattern: "^[A-Za-z0-9._:-]{8,128}$"}
+      description: Optional; when sent, reuse it for every retry of the same request. A malformed key is `400 idempotency_key_invalid`.
     RequestID:
       name: X-Request-ID
       in: header
@@ -198,17 +265,31 @@ components:
         description: {type: string, minLength: 1, maxLength: 500, description: "Not blank; no control characters"}
     Claim:
       type: object
-      required: [id, employee_id, amount_cents, currency, description, status, created_at, decided_by, decided_at]
+      required: [id, employee_id, amount_cents, currency, description, status, created_at, decided_by, decided_at, withdrawn_at, withdrawal_reason]
       properties:
         id: {type: string, format: uuid}
         employee_id: {type: string, description: Token subject of the owner}
         amount_cents: {type: integer}
         currency: {type: string, enum: [EUR]}
         description: {type: string}
-        status: {type: string, enum: [pending, approved, rejected]}
+        status:
+          type: string
+          enum: [pending, approved, rejected, withdrawn]
+          description: "`approved`, `rejected` and `withdrawn` are final."
         created_at: {type: string, format: date-time}
         decided_by: {type: [string, "null"]}
         decided_at: {type: [string, "null"], format: date-time}
+        withdrawn_at: {type: [string, "null"], format: date-time, description: "Set when status is withdrawn, otherwise null"}
+        withdrawal_reason: {type: [string, "null"], description: "Reason the owner gave when withdrawing; null when none was given or the claim is not withdrawn"}
+    Withdrawal:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 500
+          description: "Optional; null or absent means no reason. 1 to 500 characters (Unicode code points), not blank, no control characters"
     ClaimList:
       type: object
       required: [items]

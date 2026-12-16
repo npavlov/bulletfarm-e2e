@@ -45,7 +45,38 @@ retry that differs only in JSON formatting is still a duplicate.
 - Both services test against these files: `expenses` validates the events it
   produces against the schema, `audit` parses every example.
 
-### Signature
+## ExpenseWithdrawn
+
+| | |
+|---|---|
+| Producer | `expenses`, written to `expenses.outbox` in the withdrawal transaction (`POST /v1/claims/{id}/withdraw`) |
+| Consumer | `audit`, `POST /internal/v1/events` |
+| Schema | [`expense-withdrawn.v1.schema.json`](expense-withdrawn.v1.schema.json) |
+| Example | [`examples/expense-withdrawn.v1.json`](examples/expense-withdrawn.v1.json) |
+| Delivery | At least once, over HTTP, signed with HMAC-SHA256 (see [Signature](#signature)) |
+| Ordering | Not guaranteed and not needed: one withdrawal event per claim |
+
+The owner withdraws their own claim while it is `pending`, and both a
+withdrawal and a decision are final. **A claim therefore has one
+`ExpenseDecided` event or one `ExpenseWithdrawn` event, never both.**
+
+- `withdrawn_by` is always equal to `employee_id`: only the owner withdraws.
+  The consumer rejects an event where they differ as `422 invalid_event`.
+- `reason` is optional and omitted when the owner gave none. When present it
+  is 1 to 500 Unicode code points (not bytes) and contains no control
+  characters (Unicode category Cc, as Go's `unicode.IsControl`). The schema
+  states the length; the control-character rule is in the field's
+  description rather than a `pattern`, and the consumer enforces it.
+- The claim description is not part of the event.
+
+Identity and deduplication, the response table, the compatibility rules and
+the signature are those of `ExpenseDecided` above. `event_id` is unique across
+both event types: an `event_id` already recorded as the other type is
+`409 event_conflict`. The consumer must be deployed with support for
+`ExpenseWithdrawn` before the producer emits it; an older consumer answers
+`422 unsupported_schema_version` and the producer parks the event.
+
+## Signature
 
 ```
 X-Expense-Signature: t=<unix seconds>,kid=<key id>,v1=<hex HMAC-SHA256(key, t + "." + raw body)>

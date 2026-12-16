@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/npavlov/expense-platform/contracts/events/expense-withdrawn.v1.schema.json",
+  "title": "ExpenseWithdrawn v1",
+  "description": "Emitted by expenses when the owner withdraws their own pending claim. Delivered at least once to audit; event_id is stable across redeliveries. Consumers must ignore unknown fields. A claim has either one ExpenseDecided event or one ExpenseWithdrawn event, never both.",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "occurred_at", "data"],
+  "properties": {
+    "event_id": { "type": "string", "format": "uuid", "description": "Unique per event, identical on every redelivery. Consumers deduplicate by it." },
+    "event_type": { "const": "ExpenseWithdrawn" },
+    "schema_version": { "const": 1, "description": "Major version. Breaking changes increment it." },
+    "occurred_at": { "type": "string", "format": "date-time", "description": "Time of the withdrawal." },
+    "correlation_id": { "type": "string", "maxLength": 64, "description": "X-Request-ID of the API call that withdrew the claim." },
+    "data": {
+      "type": "object",
+      "required": ["claim_id", "employee_id", "amount_cents", "currency", "withdrawn_by", "withdrawn_at"],
+      "properties": {
+        "claim_id": { "type": "string", "format": "uuid" },
+        "employee_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Subject (sub) of the claim owner." },
+        "amount_cents": { "type": "integer", "minimum": 1, "maximum": 10000000, "description": "Amount of the withdrawn claim, in minor units." },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "withdrawn_by": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Subject (sub) of the caller who withdrew the claim; always equal to employee_id (only the owner withdraws)." },
+        "withdrawn_at": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500, "description": "Reason given by the owner; omitted when none was given. 1 to 500 Unicode code points (not bytes), without control characters (Unicode category Cc, as Go's unicode.IsControl). The control-character rule is not expressed as a pattern because validators disagree on Unicode classes; consumers enforce it." }
+      }
+    }
+  }
+}

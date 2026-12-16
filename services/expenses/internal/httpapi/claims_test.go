@@ -52,6 +52,10 @@ type memStore struct {
 		id   uuid.UUID
 	}
 	events int
+	// withdrawals counts ExpenseWithdrawn events; reads counts every access
+	// to a stored claim, so tests can show a request never reached it.
+	withdrawals int
+	reads       int
 }
 
 func newMemStore() *memStore {
@@ -83,6 +87,7 @@ func (m *memStore) Create(_ context.Context, id uuid.UUID, emp, key string, hash
 func (m *memStore) Get(_ context.Context, id uuid.UUID) (claims.Claim, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reads++
 	c, ok := m.claims[id]
 	if !ok {
 		return claims.Claim{}, claims.ErrNotFound
@@ -113,6 +118,7 @@ func (m *memStore) filter(keep func(claims.Claim) bool, limit int) []claims.Clai
 func (m *memStore) Decide(_ context.Context, id uuid.UUID, reviewer string, d claims.Decision, _ string) (claims.Claim, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reads++
 	c, ok := m.claims[id]
 	if !ok {
 		return claims.Claim{}, false, claims.ErrNotFound
@@ -125,6 +131,42 @@ func (m *memStore) Decide(_ context.Context, id uuid.UUID, reviewer string, d cl
 	c.Status, c.DecidedBy, c.DecidedAt = claims.Status(d), &reviewer, &now
 	m.claims[id] = c
 	m.events++
+	return c, false, nil
+}
+
+// Withdraw mirrors storage.Claims.Withdraw: the key row is kept only with a
+// successful withdrawal and shares the submission namespace.
+func (m *memStore) Withdraw(_ context.Context, id uuid.UUID, owner, key string, hash [32]byte, reason *string, _ string) (claims.Claim, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := owner + "\x00" + key
+	if key != "" {
+		if prev, ok := m.keys[k]; ok {
+			if prev.hash != hash {
+				return claims.Claim{}, false, claims.ErrIdempotencyKeyReused
+			}
+			m.reads++
+			return m.claims[prev.id], true, nil
+		}
+	}
+	m.reads++
+	c, ok := m.claims[id]
+	if !ok {
+		return claims.Claim{}, false, claims.ErrNotFound
+	}
+	if err := claims.CheckWithdrawal(c, owner); err != nil {
+		return claims.Claim{}, false, err
+	}
+	now := time.Now()
+	c.Status, c.WithdrawnAt, c.WithdrawalReason = claims.StatusWithdrawn, &now, reason
+	m.claims[id] = c
+	m.withdrawals++
+	if key != "" {
+		m.keys[k] = struct {
+			hash [32]byte
+			id   uuid.UUID
+		}{hash, id}
+	}
 	return c, false, nil
 }
 
@@ -199,7 +241,7 @@ func TestSubmitAndRead(t *testing.T) {
 		t.Errorf("Location = %q", r.header.Get("Location"))
 	}
 	// The response exposes exactly the documented fields.
-	want := []string{"amount_cents", "created_at", "currency", "decided_at", "decided_by", "description", "employee_id", "id", "status"}
+	want := []string{"amount_cents", "created_at", "currency", "decided_at", "decided_by", "description", "employee_id", "id", "status", "withdrawal_reason", "withdrawn_at"}
 	if got := slices.Sorted(maps.Keys(r.body)); !slices.Equal(got, want) {
 		t.Errorf("fields = %v, want %v", got, want)
 	}
@@ -367,21 +409,27 @@ func TestAuthorizationMatrix(t *testing.T) {
 	submit := `{"amount_cents":100,"description":"x"}`
 	type route struct{ method, path, body string }
 	routes := map[string]route{
-		"submit":  {http.MethodPost, "/v1/claims", submit},
-		"list":    {http.MethodGet, "/v1/claims", ""},
-		"get":     {http.MethodGet, "/v1/claims/" + id, ""},
-		"queue":   {http.MethodGet, "/v1/review/claims", ""},
-		"decide":  {http.MethodPost, "/v1/claims/" + id + "/decision", `{"decision":"rejected"}`},
-		"unknown": {http.MethodGet, "/v1/admin", ""},
+		"submit": {http.MethodPost, "/v1/claims", submit},
+		"list":   {http.MethodGet, "/v1/claims", ""},
+		"get":    {http.MethodGet, "/v1/claims/" + id, ""},
+		"queue":  {http.MethodGet, "/v1/review/claims", ""},
+		"decide": {http.MethodPost, "/v1/claims/" + id + "/decision", `{"decision":"rejected"}`},
+		// The claim is decided by victor below, so a permitted withdrawal is 409.
+		"withdraw": {http.MethodPost, "/v1/claims/" + id + "/withdraw", ""},
+		"unknown":  {http.MethodGet, "/v1/admin", ""},
 	}
 	// Expected status per caller; "invalid" is a token that fails verification.
 	expect := map[string]map[string]int{
-		"":        {"submit": 401, "list": 401, "get": 401, "queue": 401, "decide": 401, "unknown": 404},
-		"invalid": {"submit": 401, "list": 401, "get": 401, "queue": 401, "decide": 401, "unknown": 404},
-		"nobody":  {"submit": 403, "list": 403, "get": 403, "queue": 403, "decide": 403, "unknown": 404},
-		"bob":     {"submit": 201, "list": 200, "get": 404, "queue": 403, "decide": 403, "unknown": 404},
-		"alice":   {"submit": 201, "list": 200, "get": 200, "queue": 403, "decide": 403, "unknown": 404},
-		"victor":  {"submit": 403, "list": 403, "get": 200, "queue": 200, "decide": 200, "unknown": 404},
+		"":        {"submit": 401, "list": 401, "get": 401, "queue": 401, "decide": 401, "withdraw": 401, "unknown": 404},
+		"invalid": {"submit": 401, "list": 401, "get": 401, "queue": 401, "decide": 401, "withdraw": 401, "unknown": 404},
+		"nobody":  {"submit": 403, "list": 403, "get": 403, "queue": 403, "decide": 403, "withdraw": 403, "unknown": 404},
+		"bob":     {"submit": 201, "list": 200, "get": 404, "queue": 403, "decide": 403, "withdraw": 404, "unknown": 404},
+		"alice":   {"submit": 201, "list": 200, "get": 200, "queue": 403, "decide": 403, "withdraw": 409, "unknown": 404},
+		"victor":  {"submit": 403, "list": 403, "get": 200, "queue": 200, "decide": 200, "withdraw": 403, "unknown": 404},
+	}
+	// Decide first, so the outcome of each route does not depend on map order.
+	if r := a.do(http.MethodPost, "/v1/claims/"+id+"/decision", "victor", `{"decision":"rejected"}`); r.code != http.StatusOK {
+		t.Fatalf("setup decision: %d %v", r.code, r.body)
 	}
 	for caller, byRoute := range expect {
 		for name, want := range byRoute {
