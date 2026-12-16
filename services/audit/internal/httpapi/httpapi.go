@@ -129,44 +129,55 @@ func NewInternalRouter(d Deps) *http.ServeMux {
 			httpx.WriteProblem(w, r, http.StatusUnprocessableEntity, code, err.Error())
 			return
 		}
-		eventID, claimID, correlationID := ev.IDs()
-		// Only identifiers and the result are logged: a withdrawal's reason is
-		// untrusted free text.
-		log = log.With("event_id", eventID, "claim_id", claimID, "correlation_id", correlationID)
-
-		var inserted bool
-		switch e := ev.(type) {
-		case events.Decision:
-			inserted, err = d.Store.Record(r.Context(), e)
-		case events.Withdrawal:
-			inserted, err = d.Store.RecordWithdrawal(r.Context(), e)
-		default:
-			err = errors.New("unhandled event type")
-		}
-		switch {
-		case errors.Is(err, storage.ErrConflict):
-			d.Metrics.inc("conflict")
-			log.ErrorContext(r.Context(), "event ID reused with different content")
-			httpx.WriteProblem(w, r, http.StatusConflict, "event_conflict", "This event ID was recorded with different content.")
-		case err != nil:
-			d.Metrics.inc("error")
-			log.ErrorContext(r.Context(), "record event", "err", err)
-			httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "unavailable", "Try again later.")
-		case inserted:
-			d.Metrics.inc("recorded")
-			if dec, ok := ev.(events.Decision); ok {
-				log.InfoContext(r.Context(), "decision recorded", "decision", dec.Decision)
-			} else {
-				log.InfoContext(r.Context(), "withdrawal recorded")
-			}
-			httpx.WriteJSON(w, http.StatusCreated, map[string]string{"event_id": eventID.String(), "status": "recorded"})
-		default:
-			d.Metrics.inc("duplicate")
-			log.InfoContext(r.Context(), "duplicate event acknowledged")
-			httpx.WriteJSON(w, http.StatusOK, map[string]string{"event_id": eventID.String(), "status": "duplicate"})
-		}
+		ingest(d, log, w, r, ev)
 	})
 	return mux
+}
+
+// ingest records an event that Parse accepted and answers the producer.
+func ingest(d Deps, log *slog.Logger, w http.ResponseWriter, r *http.Request, ev events.Event) {
+	eventID, claimID, correlationID := ev.IDs()
+	// Only identifiers and the result are logged: a withdrawal's reason is
+	// untrusted free text.
+	log = log.With("event_id", eventID, "claim_id", claimID, "correlation_id", correlationID)
+
+	var inserted bool
+	var err error
+	switch e := ev.(type) {
+	case events.Decision:
+		inserted, err = d.Store.Record(r.Context(), e)
+	case events.Withdrawal:
+		inserted, err = d.Store.RecordWithdrawal(r.Context(), e)
+	default:
+		// Parse accepts a type this handler does not know. No retry can
+		// succeed, so refuse it for good and let the producer park the event.
+		d.Metrics.inc("invalid")
+		log.ErrorContext(r.Context(), "event rejected: unhandled event type", "event_type", ev.Type())
+		httpx.WriteProblem(w, r, http.StatusUnprocessableEntity, "unsupported_schema_version", events.ErrUnsupportedVersion.Error())
+		return
+	}
+	switch {
+	case errors.Is(err, storage.ErrConflict):
+		d.Metrics.inc("conflict")
+		log.ErrorContext(r.Context(), "event ID reused with different content")
+		httpx.WriteProblem(w, r, http.StatusConflict, "event_conflict", "This event ID was recorded with different content.")
+	case err != nil:
+		d.Metrics.inc("error")
+		log.ErrorContext(r.Context(), "record event", "err", err)
+		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "unavailable", "Try again later.")
+	case inserted:
+		d.Metrics.inc("recorded")
+		if dec, ok := ev.(events.Decision); ok {
+			log.InfoContext(r.Context(), "decision recorded", "decision", dec.Decision)
+		} else {
+			log.InfoContext(r.Context(), "withdrawal recorded")
+		}
+		httpx.WriteJSON(w, http.StatusCreated, map[string]string{"event_id": eventID.String(), "status": "recorded"})
+	default:
+		d.Metrics.inc("duplicate")
+		log.InfoContext(r.Context(), "duplicate event acknowledged")
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"event_id": eventID.String(), "status": "duplicate"})
+	}
 }
 
 func health(mux *http.ServeMux, d Deps) {

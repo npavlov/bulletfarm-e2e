@@ -34,6 +34,22 @@ ALTER TABLE expenses.outbox DROP CONSTRAINT outbox_event_type_known;
 ALTER TABLE expenses.outbox
     ADD CONSTRAINT outbox_event_type_known CHECK (event_type IN ('ExpenseDecided', 'ExpenseWithdrawn'));
 
+-- withdrawn is final: no role changes a withdrawn claim, whatever the UPDATE
+-- sets. A CHECK constraint cannot see the old row, so this is a trigger; it
+-- reports check_violation with its own constraint name, like the constraints
+-- above. The table owner could still drop it, the runtime role could not.
+-- +goose StatementBegin
+CREATE FUNCTION expenses.reject_withdrawn_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'a withdrawn claim is final'
+        USING ERRCODE = 'check_violation', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME, CONSTRAINT = 'claims_withdrawn_final';
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER claims_withdrawn_final BEFORE UPDATE ON expenses.claims
+    FOR EACH ROW WHEN (OLD.status = 'withdrawn') EXECUTE FUNCTION expenses.reject_withdrawn_change();
+
 -- The runtime role may set the withdrawal columns, and still nothing else:
 -- the amount and description stay immutable after submission.
 GRANT UPDATE (withdrawn_at, withdrawal_reason) ON expenses.claims TO expenses_app;
@@ -42,6 +58,9 @@ GRANT UPDATE (withdrawn_at, withdrawal_reason) ON expenses.claims TO expenses_ap
 -- Fails while withdrawn claims or ExpenseWithdrawn events exist, which is
 -- intended: they cannot be represented before this migration.
 REVOKE UPDATE (withdrawn_at, withdrawal_reason) ON expenses.claims FROM expenses_app;
+
+DROP TRIGGER claims_withdrawn_final ON expenses.claims;
+DROP FUNCTION expenses.reject_withdrawn_change();
 
 ALTER TABLE expenses.outbox DROP CONSTRAINT outbox_event_type_known;
 ALTER TABLE expenses.outbox
