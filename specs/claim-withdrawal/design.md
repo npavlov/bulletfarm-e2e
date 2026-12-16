@@ -1,22 +1,20 @@
 # Withdraw a pending claim: technical design
 
-## Revision 2
+## Revision 3
 
-The design review returned one finding: `audit-withdrawal` implements
-protections (validation of a new inbound event, the tamper protection and
-grants of a new audit table) but was staffed as a Backend unit with no
-protection criteria. Changed:
+The change is implemented and published (revision 2 of this design). Three
+findings are open; this revision fixes them and changes nothing else. The plan
+at the end holds only this remaining work, as one unit.
 
-- `audit-withdrawal` is now a **Security** unit. Its protection criteria moved
-  out of `acceptance` into a new `security_acceptance`; they are not repeated.
-- New section "Protections" under "Audit service" states the rules those
-  criteria test. Two of them are new decisions: the reason is counted in
-  Unicode code points on both sides, and the audit parser rejects a reason
-  with a control character (mirrored as one sentence in the contract).
-- "Units and crew" and "Verification" follow.
+1. **Deploy order** (Code Review, medium). Both deploy scripts now finish
+   audit's migration and rollout before they apply the new expenses build. See
+   "Release order".
+2. **Ingest fallback.** An event type that `Parse` accepts but the handler does
+   not know is refused for good with 422, not 503. See "Audit service".
+3. **Finality of `withdrawn`.** A trigger in migration 005 refuses every UPDATE
+   of a withdrawn claim, for every role. See "Migration".
 
-Nothing else changed: the expenses unit, the contract shapes, the surfaces
-and the dependencies are those of revision 1.
+Revision 2 made `audit-withdrawal` a Security unit and added "Protections".
 
 ## Summary
 
@@ -28,8 +26,10 @@ applied. The audit service accepts the new event into a separate append-only
 table and returns it in the existing `decisions` array of the claim's trail as
 an entry with `decision: "withdrawn"`.
 
-Three units: the contracts first, then the expenses service and the audit
-service in parallel, each with a Security Hand and a Tester.
+The database itself keeps a withdrawn claim withdrawn, and the deploy scripts
+release audit before the expenses build that emits the new event.
+
+Remaining work: one unit, with a Security Hand and a Tester.
 
 ## Open questions
 
@@ -108,10 +108,28 @@ filters on `pending`. `RequiredSchemaVersion` becomes 5.
 - Replace `outbox_event_type_known` to allow `ExpenseWithdrawn`. The existing
   `UNIQUE (aggregate_id, event_type)` then allows one withdrawal event per
   claim.
+- **Finality (revision 3).** Trigger `claims_withdrawn_final`, `BEFORE UPDATE
+  ... FOR EACH ROW WHEN (OLD.status = 'withdrawn')`, calls the new function
+  `expenses.reject_withdrawn_change()`, which raises `check_violation` with
+  constraint name `claims_withdrawn_final`, so callers and tests see it like
+  the CHECK constraints. It refuses any UPDATE of such a row, also one that
+  changes nothing. It binds the runtime role, the table owner and a superuser
+  alike; as in audit, an owner can still drop the trigger by DDL. The service
+  is unaffected: both its UPDATEs filter on `pending`, and row locks do not
+  fire the trigger. DELETE needs no trigger: `expenses_app` has no privilege,
+  and the outbox foreign key stops everyone else while the event exists.
 - `GRANT UPDATE (withdrawn_at, withdrawal_reason) ON expenses.claims TO
   expenses_app`. No other privilege changes; `idempotency_keys` is unchanged.
-- `Down` reverses all of it and fails while withdrawn rows exist, which is
-  intended.
+- `Down` reverses all of it, trigger and function included, and fails while
+  withdrawn rows exist, which is intended.
+- 005 is edited in place because it is not released. A database that already
+  ran the earlier 005 of this branch does not get the trigger from goose: run
+  `migrate down` and `up` there, or recreate the stand.
+
+The trigger fires before CHECK constraints, so four checks in
+`TestDatabaseEnforcesWithdrawalRules` that update an already withdrawn claim
+(reviewer added, blank reason, 501 and 500 characters) must reach their
+constraint from a pending claim, in the one UPDATE that withdraws it.
 
 Existing rows satisfy every new constraint. The constraint swaps take a brief
 exclusive lock on two small tables.
@@ -202,6 +220,13 @@ claim has one decision event or one withdrawal event, never both.
 - `internal/httpapi/httpapi.go`: the `Store` interface and the ingest handler
   cover both kinds; responses, metric labels and the reviewers-only read are
   unchanged.
+- **Unhandled type (revision 3).** The `default` branch of the handler's type
+  switch answers 422 `unsupported_schema_version`, counts as `invalid` and
+  stores nothing: a retry cannot succeed, so the producer must park the event.
+  `Parse` never returns such a type today, so the part of the handler after
+  parsing moves into an unexported function that takes an `events.Event`; the
+  test calls it with a type of its own. `Deps` gets no test seam. A store
+  failure stays 503.
 
 ### Protections
 
@@ -261,162 +286,142 @@ tests them.
 Compatibility: both changes are additive, but they widen two enums (`status`
 and the trail's `decision`) that existing clients may switch on.
 
+## Release order
+
+An older audit build answers `ExpenseWithdrawn` with 422 and the outbox parks
+the event at once. `scripts/deploy-local.sh` and `scripts/aws/deploy.sh` apply
+everything together today, so either service can become ready first.
+
+Both scripts call one new helper in `scripts/lib.sh`,
+`apply_release GEN TIMEOUT` (`GEN` is the generated kustomization):
+
+1. Delete the finished setup jobs, as today.
+2. Apply `GEN` with the selector `app.kubernetes.io/name!=expenses`. That is
+   everything, both migrate jobs included, except the expenses Deployment and
+   Service, the only objects with that label value.
+3. Wait for PostgreSQL, `db-bootstrap`, both migrate jobs, then
+   `rollout status deployment/audit`.
+4. Apply `GEN` without a selector, then wait for the expenses rollout.
+
+- **Any failure stops the helper before step 4**, so the previous expenses
+  build keeps serving and emits no new event. The local script's
+  `| grep -v unchanged || true` hides a failed apply, after which `rollout
+  status` would pass on the old audit build; the helper must not do that.
+- **First installation:** audit does not need expenses to become ready. Until
+  step 4 the AWS ingress points at a Service that does not exist yet; the
+  public health check runs after it.
+- **Repeated run:** step 4 finds the jobs unchanged and does not run them
+  again. The previous expenses build runs against schema 5 during step 3,
+  which it already had to support.
+- The local script still waits for `devidp` and Prometheus, after the helper.
+
+Not covered: the order holds for the images of one run. Passing a new
+`EXPENSES_IMAGE` with an old `AUDIT_IMAGE`, or rolling both back, is still the
+operator's responsibility; a parked event is recovered with
+`scripts/outbox.sh requeue`.
+
 ## Units and crew
 
-One Hand could do this, but the change spans two separately built and
-deployed Go modules whose only coupling is the event contract. Fixing that
-contract first lets the two services proceed in parallel against committed
-files instead of prose. Each service unit implements protections of its own,
-so each gets a Security Hand with its own protection criteria.
+The contracts, the expenses service and the audit service are built and merged
+(units `contracts`, `expenses-withdraw`, `audit-withdrawal` of revision 2).
 
-- **contracts** (backend, no Tester): six contract files, fully specified
-  above. No profile command reads them on their own, so a feature-local
-  Tester has nothing to run; the durable checks land in the two service units
-  (schema and example in the expenses contract test, example parsing in the
-  audit tests).
-- **expenses-withdraw** (security, Tester): it implements the protections of
-  this feature: owner-only access that does not reveal other claims, the
-  group rule, validation of untrusted free text that ends up in the audit
-  trail, caller-scoped idempotency keys and the runtime role's column grants.
-  An independent Tester checks those criteria at the HTTP layer.
-- **audit-withdrawal** (security, Tester): besides storage and the merged
-  read, it implements new protections: validation of a new inbound event with
-  untrusted free text, the owner-only invariant, a new append-only table with
-  its trigger function, CHECK constraints and runtime-role grants, and it
-  widens what the reviewers-only read returns. The HMAC check and the group
-  rule are existing code, but the unit must show they hold for the new event
-  and the new data. A Tester independently checks criterion 9 and the
-  protection criteria against the committed example.
-
-Both service units need `contracts`; they do not need each other.
+**review-fixes** is one unit: three small fixes, no shared interfaces, and
+splitting them would cost more than it saves. It is a Security unit because the
+trigger is a protection of the claim record and the 422 decides what happens to
+an event the service cannot handle. A Tester checks both, and the release
+order, independently.
 
 ## Verification
 
-Profile commands: build, `make test`, `make vet`, `make fmt-check`. They cover
-criteria 1–5, 7–9, 12, the first half of 6 and the event half of 10.
+Profile commands: build, `make test`, `make vet`, `make fmt-check`. Final
+checks: `make test-integration` and `make api-lint`. Docker is available, so
+the Hand and the Tester run both and report the results. Before this revision
+both passed on the run branch.
 
-Not covered by the profile, so each Hand runs them when Docker is available
-and records in its receipt whether it did:
+- **Order:** `tests/manifests/deploy_order_test.go` (runs in `make test`)
+  sources `lib.sh` in bash with a stub `kubectl` that records its calls, and
+  renders the overlays to check what the selector leaves out.
+- **Scripts for real:** `deploy-local.sh` twice on a throwaway kind cluster
+  (`KIND_CLUSTER`). The `docker-desktop` context holds the operator's own
+  stand and must not be touched. The AWS script has no stand to run against;
+  it is covered by the helper test and `bash -n`.
+- **Finality:** integration tests. `scripts/test-integration.sh` also runs
+  `migrate up`, `down`, `up` for each service before the tests, which shows
+  that the newest `Down` works and leaves nothing behind.
 
-- `make test-integration`: the withdrawal-versus-decision race (second half of
-  criterion 6), the migrations (11) and the database constraints and grants.
-  `make vet` only compiles these tests.
-- `make api-lint`: the two OpenAPI files (criterion 10). Without Docker, the
-  Redocly CLI at the version pinned in the `Makefile` with
-  `contracts/http/redocly.yaml` gives the same result.
-
-Where neither can run, those points are reserved for Manual QA. When this
-revision was written, Docker was not running on the host and no local
-PostgreSQL was installed. Unless Docker is started before the units run, the
-database-level protection criteria (expenses-withdraw's fifth,
-audit-withdrawal's third), the race and the migrations are written and
-compiled but not executed, and go to Manual QA.
-
-## Rollout
-
-Deploy the audit service (migration 003 and the new build) before the
-expenses service starts producing. An older audit build answers the new event
-with 422, the worker parks it, and an operator has to requeue it through the
-outbox admin endpoint. Expenses pods wait for migration 005 through the
-readiness check. Older expenses pods keep working during the rollout: they do
-not read the new columns and answer a decision on a withdrawn claim with 409
-`already_decided`.
+A scratch copy of the branch with this trigger and round trip behaved as
+described: all three roles were refused, 005 and audit's 003 went down and up,
+and only the four checks named under "Migration" failed.
 
 ```bulletfarm-plan
 {
   "schema": 2,
-  "token_budget": 4000000,
+  "token_budget": 2000000,
   "not_needed": [
-    {"work": "A new table for withdrawal idempotency keys", "reason": "expenses.idempotency_keys already holds (employee, key, hash, claim); a prefixed hash separates withdrawals from submissions."},
-    {"work": "A query change for the review queue", "reason": "ListPending already filters status = 'pending'; criterion 8 needs a test only."},
-    {"work": "Code to block edits of a withdrawn claim", "reason": "No endpoint edits a claim and the runtime role can update only the decision and withdrawal columns."},
-    {"work": "Changing audit.decisions or its constraints", "reason": "Withdrawals go to a separate append-only table, so the four-eyes constraint on decisions stays as it is."},
-    {"work": "Changes to libs/platform (empty-body handling in httpx.DecodeJSON)", "reason": "The withdraw handler treats Content-Length 0 as no reason before decoding; no shared code changes."},
-    {"work": "Outbox worker and delivery changes", "reason": "The worker sends stored payloads whatever their event type."},
-    {"work": "End-to-end tests, scripts/demo.sh and deploy manifests", "reason": "Integrated behaviour is left to on-demand Manual QA; migrations are embedded, so the migrate jobs pick them up unchanged."},
-    {"work": "docs/architecture.md and README wording", "reason": "The spec asks for the contracts only; the role table and event name there can follow in a documentation change."}
+    {
+      "work": "Rebuilding the contracts, expenses and audit units of revision 2",
+      "reason": "They are merged and published; the findings do not touch their behaviour otherwise."
+    },
+    {
+      "work": "Database finality for approved and rejected claims",
+      "reason": "Not in the findings; those states and their constraints predate this change."
+    },
+    {
+      "work": "A feature flag or an audit version check in the expenses service",
+      "reason": "The scripts can hold the order without a new setting or a runtime dependency between the services."
+    },
+    {
+      "work": "Automatic requeue of parked events",
+      "reason": "With the order enforced a release no longer parks them; scripts/outbox.sh requeue covers the rest."
+    },
+    {
+      "work": "Changes to contracts/**",
+      "reason": "contracts/events/README.md already states the 422 answer and the audit-first rule."
+    },
+    {
+      "work": "Changes to the Kubernetes manifests",
+      "reason": "The existing app.kubernetes.io/name label already separates the expenses Deployment and Service."
+    },
+    {
+      "work": "A DELETE or TRUNCATE trigger on expenses.claims",
+      "reason": "expenses_app has neither privilege and the outbox foreign key blocks deleting a claim that has an event."
+    }
   ],
   "units": [
     {
-      "id": "contracts",
-      "role": "backend",
-      "tester": false,
-      "title": "Publish the ExpenseWithdrawn v1 contract and document both HTTP APIs",
-      "surface": [
-        "contracts/**",
-        "contracts/events/expense-withdrawn.v1.schema.json",
-        "contracts/events/examples/expense-withdrawn.v1.json"
-      ],
-      "acceptance": [
-        "contracts/events/expense-withdrawn.v1.schema.json is a draft 2020-12 schema with the envelope and data fields of the design's table, and contracts/events/examples/expense-withdrawn.v1.json validates against it with format assertion on; the receipt names the validator used.",
-        "The example has withdrawn_by equal to employee_id, a reason, a correlation_id and a claim_id that no ExpenseDecided example uses.",
-        "contracts/events/README.md has an ExpenseWithdrawn section naming producer, consumer, schema, the rule that a claim has one decision event or one withdrawal event, and that reason is 1 to 500 Unicode code points without control characters; the schema's description of reason says the same.",
-        "contracts/http/expenses.openapi.yaml documents POST /v1/claims/{id}/withdraw with the optional Idempotency-Key, the optional reason body and responses 200, 400, 401, 403, 404, 409, 413, 415 and 422; Claim.status includes withdrawn and Claim requires nullable withdrawn_at and withdrawal_reason.",
-        "contracts/http/audit.openapi.yaml lists withdrawn in the decision enum, documents the optional reason on an entry and accepts either event schema on POST /internal/v1/events.",
-        "contracts/http/errors.md lists 409 already_withdrawn and mentions the withdraw endpoint for validation_failed, idempotency_key_invalid and idempotency_key_reused.",
-        "Both OpenAPI files pass the Redocly lint of make api-lint (or the same pinned CLI without Docker), and make test still passes."
-      ],
-      "needs": []
-    },
-    {
-      "id": "expenses-withdraw",
+      "id": "review-fixes",
       "role": "security",
       "tester": true,
-      "title": "Withdraw endpoint, status rules, storage and migration 005 in the expenses service",
+      "title": "Enforce the release order, reject unhandled event types for good and make withdrawn final in the database",
       "surface": [
-        "services/expenses/**",
+        "scripts/lib.sh",
+        "scripts/deploy-local.sh",
+        "scripts/aws/deploy.sh",
+        "scripts/test-integration.sh",
+        "tests/manifests/deploy_order_test.go",
+        "services/audit/internal/httpapi/httpapi.go",
+        "services/audit/internal/httpapi/httpapi_test.go",
         "services/expenses/migrations/005_claim_withdrawal.sql",
-        "services/expenses/internal/httpapi/withdraw_test.go",
         "services/expenses/internal/storage/withdraw_integration_test.go"
       ],
       "acceptance": [
-        "The owner's POST /v1/claims/{id}/withdraw on a pending claim returns 200 with status withdrawn, a non-null withdrawn_at and the sent withdrawal_reason; GET /v1/claims and GET /v1/claims/{id} then show the same for the owner.",
-        "A withdrawal with no body (Content-Length 0), with {} or with a null reason succeeds and stores a null reason.",
-        "Withdrawing an approved or rejected claim returns 409 already_decided, and an already withdrawn claim returns 409 already_withdrawn, both as application/problem+json with code and request_id.",
-        "A reviewer's decision on a withdrawn claim returns 409 already_withdrawn and leaves the claim withdrawn.",
-        "With an Idempotency-Key, repeating the same claim and reason returns 200 with Idempotent-Replayed: true and the store holds one ExpenseWithdrawn event; the same key with another reason or claim returns 422 idempotency_key_reused; a repeat without the key returns 409.",
-        "GET /v1/review/claims does not list a withdrawn claim.",
-        "The produced ExpenseWithdrawn event, with and without a reason, and contracts/events/examples/expense-withdrawn.v1.json validate against contracts/events/expense-withdrawn.v1.schema.json in the contract test, and the event does not contain the claim description.",
-        "Migration 005 is a new file, migrations 001 to 004 are byte-identical to the base, and storage.RequiredSchemaVersion is 5.",
-        "Integration tests (build tag integration) cover: the claim update and the outbox row commit together; a withdrawal racing decisions on one claim leaves exactly one applied and exactly one outbox row for the claim; a key replay writes no second event. They compile under make vet, and the receipt states whether make test-integration was run.",
-        "make test, make vet and make fmt-check pass, with unit tests for CheckWithdrawal, CheckDecision on a withdrawn claim, reason validation and the HTTP cases above."
+        "A test with a stub kubectl shows that apply_release applies with the selector app.kubernetes.io/name!=expenses, then waits for postgres, db-bootstrap, expenses-migrate, audit-migrate and the audit rollout, and only then applies without the selector and waits for the expenses rollout.",
+        "The same test shows that when the first apply, the wait for audit-migrate or the audit rollout fails, the helper returns non-zero and the second apply is never called.",
+        "A test over the local, local-observability and aws overlays shows that the only objects labelled app.kubernetes.io/name=expenses are the expenses Deployment and Service.",
+        "scripts/deploy-local.sh and scripts/aws/deploy.sh both release through apply_release and contain no other apply of the generated kustomization; both pass bash -n, and the helper works with bash 3.2.",
+        "On a throwaway kind cluster, scripts/deploy-local.sh succeeds on a first installation and again on a second run; the receipt gives the result, or says why it was not run. The docker-desktop context is not used.",
+        "make test-integration applies, rolls back and re-applies the newest migration of both services before the tests, and passes; make api-lint passes. The receipt reports both results.",
+        "Withdrawing, deciding, replaying a key and the withdrawal-versus-decision race behave as before: their existing tests pass unchanged.",
+        "The four checks of TestDatabaseEnforcesWithdrawalRules named in the design still assert their original constraints, reached from a pending claim, and a 500-character reason is still accepted.",
+        "Only the files of this unit's surface change, .bulletfarm/profile.toml is not among them, and make test, make vet and make fmt-check pass."
       ],
       "security_acceptance": [
-        "Withdrawing another employee's claim returns 404 not_found with the same body as an unknown claim ID, whatever that claim's status, and changes nothing.",
-        "A caller who is only in the reviewers group gets 403 forbidden, and a request without a valid token gets 401, before the claim is read.",
-        "A reason of 501 characters, a blank reason and a reason with a control character each return 422 validation_failed with a detail naming reason; 500 characters is accepted. An unknown body field returns 400 malformed_body.",
-        "A malformed Idempotency-Key returns 400 idempotency_key_invalid, and a key is scoped to the caller: another employee using the same key is not served the first employee's claim.",
-        "The database rejects, by constraint, a withdrawn claim without withdrawn_at, a claim that is both decided and withdrawn, and a reason on a claim that is not withdrawn; expenses_app gains UPDATE on withdrawn_at and withdrawal_reason only and still cannot change amount_cents or description. Integration tests assert these.",
-        "The withdrawal reason is never written to the service log."
+        "Integration tests show that for a withdrawn claim an UPDATE that approves it, one that reopens it as pending, one that changes its reason and one that changes withdrawn_at each fail with SQLSTATE 23514 and constraint claims_withdrawn_final, as expenses_app, as expenses_migrator (the table owner) and as the superuser, and that the row is unchanged afterwards.",
+        "The same trigger does not affect a pending claim: it can still be approved, rejected or withdrawn by expenses_app.",
+        "expenses_app has the same column privileges on expenses.claims as before and cannot drop or disable the trigger.",
+        "A unit test passes an event type the handler does not know to the ingest code after parsing and gets 422 with code unsupported_schema_version, nothing stored and the invalid counter increased; a store failure on a known type still returns 503."
       ],
-      "needs": ["contracts"]
-    },
-    {
-      "id": "audit-withdrawal",
-      "role": "security",
-      "tester": true,
-      "title": "Accept ExpenseWithdrawn in the audit service and show it in the claim's trail",
-      "surface": [
-        "services/audit/**",
-        "services/audit/migrations/003_create_withdrawals.sql"
-      ],
-      "acceptance": [
-        "POST /internal/v1/events with the signed contracts/events/examples/expense-withdrawn.v1.json returns 201 recorded; the same bytes again return 200 duplicate; the same event_id with different content, including a different reason only, returns 409 event_conflict.",
-        "The same event without a reason is accepted, and so is one whose reason is 500 non-ASCII characters. Unknown extra fields are ignored. schema_version 2 or an unknown event_type returns 422 unsupported_schema_version.",
-        "ExpenseDecided events, their three examples and the existing tests behave as before.",
-        "GET /v1/audit/claims/{id}/decisions, called by a reviewer, returns the withdrawal as an entry of the decisions array with decision withdrawn, decided_by the owner's subject, decided_at the withdrawal time and reason when one was given (no reason key otherwise); entries are in time order.",
-        "Migration 003 is a new file, migrations 001 and 002 are byte-identical to the base, and storage.RequiredSchemaVersion is 3.",
-        "Integration tests (build tag integration) cover: a withdrawal is recorded once under concurrent redelivery; an event ID already recorded as the other kind returns ErrConflict; ByClaim returns a stored withdrawal with its reason. They compile under make vet, and the receipt states whether make test-integration was run.",
-        "make test, make vet and make fmt-check pass, with unit tests for parsing, the content hash and the HTTP cases above."
-      ],
-      "security_acceptance": [
-        "A correctly signed withdrawal event returns 422 invalid_event and nothing is stored when event_id, occurred_at, claim_id, employee_id, withdrawn_by, withdrawn_at or amount_cents is missing, employee_id or withdrawn_by is longer than 128 bytes, amount_cents is not positive, currency is not three capital letters, withdrawn_by differs from employee_id, or reason is empty, longer than 500 characters or contains a control character.",
-        "A withdrawal event with no signature, a signature made with another key or over another body, a stale timestamp, or a user token in place of the signature returns 401 invalid_signature and nothing is stored.",
-        "Integration tests assert that UPDATE, DELETE and TRUNCATE on audit.withdrawals fail with insufficient_privilege for audit_app and for the table owner; that audit_app holds only SELECT and INSERT on the table and cannot drop its triggers; and that a direct INSERT is refused by CHECK constraints when withdrawn_by differs from employee_id, when reason is empty and when reason has 501 characters.",
-        "GET /v1/audit/claims/{id}/decisions for a claim with a recorded withdrawal returns 401 without a valid token and 403 to a caller outside the reviewers group, the claim's owner included; neither response contains the reason.",
-        "A unit test that captures the service logger shows that a marker string sent as the reason appears in no log line when the event is recorded, redelivered, refused as a conflict, or rejected as invalid (reason over 500 characters; withdrawn_by different from employee_id), and that the 422 response does not echo it."
-      ],
-      "needs": ["contracts"]
+      "needs": []
     }
   ]
 }
