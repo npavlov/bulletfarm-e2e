@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/npavlov/expense-platform/services/expenses/internal/claims"
 )
@@ -351,11 +352,11 @@ func TestDatabaseEnforcesWithdrawalRules(t *testing.T) {
 		{"withdrawn without withdrawn_at", `UPDATE expenses.claims SET status = 'withdrawn' WHERE id = $1`, pending.ID, checkViolation, "claims_withdrawal_consistent"},
 		{"withdrawn_at on a pending claim", `UPDATE expenses.claims SET withdrawn_at = now() WHERE id = $1`, pending.ID, checkViolation, "claims_withdrawal_consistent"},
 		{"decided and withdrawn", `UPDATE expenses.claims SET status = 'withdrawn', withdrawn_at = now() WHERE id = $1`, approved.ID, checkViolation, "claims_decision_consistent"},
-		{"withdrawn claim gets a reviewer", `UPDATE expenses.claims SET decided_by = 'rev-1', decided_at = now() WHERE id = $1`, withdrawn.ID, checkViolation, "claims_decision_consistent"},
+		{"withdrawn with a reviewer", `UPDATE expenses.claims SET status = 'withdrawn', withdrawn_at = now(), decided_by = 'rev-1', decided_at = now() WHERE id = $1`, pending.ID, checkViolation, "claims_decision_consistent"},
 		{"reason on a pending claim", `UPDATE expenses.claims SET withdrawal_reason = 'x' WHERE id = $1`, pending.ID, checkViolation, "claims_withdrawal_reason_valid"},
 		{"reason on an approved claim", `UPDATE expenses.claims SET withdrawal_reason = 'x' WHERE id = $1`, approved.ID, checkViolation, "claims_withdrawal_reason_valid"},
-		{"blank reason", `UPDATE expenses.claims SET withdrawal_reason = '   ' WHERE id = $1`, withdrawn.ID, checkViolation, "claims_withdrawal_reason_valid"},
-		{"501-character reason", `UPDATE expenses.claims SET withdrawal_reason = repeat('я', 501) WHERE id = $1`, withdrawn.ID, checkViolation, "claims_withdrawal_reason_valid"},
+		{"blank reason", `UPDATE expenses.claims SET status = 'withdrawn', withdrawn_at = now(), withdrawal_reason = '   ' WHERE id = $1`, pending.ID, checkViolation, "claims_withdrawal_reason_valid"},
+		{"501-character reason", `UPDATE expenses.claims SET status = 'withdrawn', withdrawn_at = now(), withdrawal_reason = repeat('я', 501) WHERE id = $1`, pending.ID, checkViolation, "claims_withdrawal_reason_valid"},
 		{"unknown status", `UPDATE expenses.claims SET status = 'cancelled' WHERE id = $1`, pending.ID, checkViolation, "claims_status_valid"},
 		{"amount changed after withdrawal", `UPDATE expenses.claims SET amount_cents = 1 WHERE id = $1`, withdrawn.ID, insufficientPrivilege, ""},
 		{"description changed after withdrawal", `UPDATE expenses.claims SET description = 'Dinner' WHERE id = $1`, withdrawn.ID, insufficientPrivilege, ""},
@@ -373,7 +374,7 @@ func TestDatabaseEnforcesWithdrawalRules(t *testing.T) {
 	}
 
 	// A 500-character reason is within the bound.
-	if _, err := pool.Exec(ctx, `UPDATE expenses.claims SET withdrawal_reason = repeat('я', 500) WHERE id = $1`, withdrawn.ID); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE expenses.claims SET status = 'withdrawn', withdrawn_at = now(), withdrawal_reason = repeat('я', 500) WHERE id = $1`, pending.ID); err != nil {
 		t.Fatalf("500-character reason: %v", err)
 	}
 
@@ -387,5 +388,111 @@ func TestDatabaseEnforcesWithdrawalRules(t *testing.T) {
 		if can != updatable[col] {
 			t.Errorf("UPDATE on expenses.claims.%s = %v, want %v", col, can, updatable[col])
 		}
+	}
+}
+
+// claimRow returns the whole stored row as text, to compare before and after.
+func claimRow(t *testing.T, s *Claims, id uuid.UUID) string {
+	t.Helper()
+	var row string
+	if err := s.pool.QueryRow(testCtx(t), `SELECT to_jsonb(c)::text FROM expenses.claims c WHERE id = $1`, id).Scan(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+// TestWithdrawnIsFinalInTheDatabase writes directly, bypassing the service.
+// Apart from the trigger every UPDATE here is valid: it satisfies all CHECK
+// constraints and uses only columns expenses_app may set. The trigger refuses
+// it for the runtime role, the table owner and a superuser alike.
+func TestWithdrawnIsFinalInTheDatabase(t *testing.T) {
+	app := appPool(t)
+	s := NewClaims(app)
+	ctx := testCtx(t)
+	emp := "emp-" + uuid.NewString()
+	withdrawn := submit(t, s, emp)
+	if _, _, err := withdraw(s, t, withdrawn, emp, "", "Duplicate", ""); err != nil {
+		t.Fatal(err)
+	}
+	before := claimRow(t, s, withdrawn.ID)
+
+	roles := []struct {
+		name string
+		pool *pgxpool.Pool
+	}{
+		{"expenses_app", app},
+		{"expenses_migrator", testPool(t, "TEST_MIGRATOR_URL")},
+		{"postgres", superPool(t)},
+	}
+	updates := []struct{ name, set string }{
+		{"approve", `status = 'approved', decided_by = 'rev-1', decided_at = now(), withdrawn_at = NULL, withdrawal_reason = NULL`},
+		{"reopen", `status = 'pending', withdrawn_at = NULL, withdrawal_reason = NULL`},
+		{"change the reason", `withdrawal_reason = 'Another reason'`},
+		{"change withdrawn_at", `withdrawn_at = withdrawn_at - interval '1 day'`},
+	}
+	for _, role := range roles {
+		var user string
+		var owner, super bool
+		err := role.pool.QueryRow(ctx, `
+			SELECT current_user, current_user = tableowner, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+			FROM pg_tables WHERE schemaname = 'expenses' AND tablename = 'claims'`).Scan(&user, &owner, &super)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if user != role.name || owner != (role.name == "expenses_migrator") || super != (role.name == "postgres") {
+			t.Fatalf("connected as %s (owner=%v superuser=%v), want %s", user, owner, super, role.name)
+		}
+		for _, u := range updates {
+			t.Run(role.name+"/"+u.name, func(t *testing.T) {
+				_, err := role.pool.Exec(ctx, `UPDATE expenses.claims SET `+u.set+` WHERE id = $1`, withdrawn.ID)
+				assertPgError(t, err, checkViolation, "claims_withdrawn_final")
+				if after := claimRow(t, s, withdrawn.ID); after != before {
+					t.Fatalf("withdrawn claim changed:\n%s\nwant\n%s", after, before)
+				}
+			})
+		}
+	}
+
+	// The runtime role cannot get the protection out of the way.
+	for name, sql := range map[string]string{
+		"drop trigger":     `DROP TRIGGER claims_withdrawn_final ON expenses.claims`,
+		"disable trigger":  `ALTER TABLE expenses.claims DISABLE TRIGGER claims_withdrawn_final`,
+		"replace function": `CREATE OR REPLACE FUNCTION expenses.reject_withdrawn_change() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'`,
+		"drop function":    `DROP FUNCTION expenses.reject_withdrawn_change() CASCADE`,
+		"skip triggers":    `SET session_replication_role = replica`,
+	} {
+		t.Run("expenses_app/"+name, func(t *testing.T) {
+			_, err := app.Exec(ctx, sql)
+			assertPgError(t, err, insufficientPrivilege, "")
+		})
+	}
+	var enabled string
+	if err := app.QueryRow(ctx, `SELECT tgenabled::text FROM pg_trigger WHERE tgrelid = 'expenses.claims'::regclass AND tgname = 'claims_withdrawn_final'`).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != "O" {
+		t.Fatalf("trigger state = %q, want O (enabled)", enabled)
+	}
+}
+
+// TestPendingClaimIsNotFinal: the trigger leaves a pending claim alone; the
+// runtime role can still approve, reject or withdraw it.
+func TestPendingClaimIsNotFinal(t *testing.T) {
+	app := appPool(t)
+	s := NewClaims(app)
+	for status, set := range map[claims.Status]string{
+		claims.StatusApproved:  `status = 'approved', decided_by = 'rev-1', decided_at = now()`,
+		claims.StatusRejected:  `status = 'rejected', decided_by = 'rev-1', decided_at = now()`,
+		claims.StatusWithdrawn: `status = 'withdrawn', withdrawn_at = now(), withdrawal_reason = 'Duplicate'`,
+	} {
+		t.Run(string(status), func(t *testing.T) {
+			c := submit(t, s, "emp-"+uuid.NewString())
+			if _, err := app.Exec(testCtx(t), `UPDATE expenses.claims SET `+set+` WHERE id = $1`, c.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.Get(testCtx(t), c.ID); err != nil || got.Status != status {
+				t.Fatalf("claim = %+v %v, want status %s", got, err, status)
+			}
+		})
 	}
 }

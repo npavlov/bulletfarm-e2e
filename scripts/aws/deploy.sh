@@ -52,12 +52,7 @@ kubectl --context "$CTX" -n istio-system rollout status daemonset/istio-cni-node
 kubectl --context "$CTX" -n istio-system rollout status deployment/istiod --timeout=5m
 kubectl --context "$CTX" apply -k "$root/deploy/istio/aws"
 
-step "Apply"
-k delete job -l expense-platform/job=setup --ignore-not-found >/dev/null
-kubectl --context "$CTX" apply -k "$gen"
-k rollout status statefulset/postgres --timeout=300s
-k wait --for=condition=complete job/db-bootstrap job/expenses-migrate job/audit-migrate --timeout=300s
-for d in audit expenses; do k rollout status "deployment/$d" --timeout=300s; done
+apply_release "$gen" 300s
 
 step "Public endpoint"
 for _ in $(seq 1 60); do

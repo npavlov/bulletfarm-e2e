@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -158,6 +159,101 @@ func TestIngest(t *testing.T) {
 	rec := post(internal, v2, signed(v2))
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "unsupported_schema_version") {
 		t.Fatalf("v2 event: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// unhandledEvent is an event type that Parse would accept and the ingest
+// handler does not know.
+type unhandledEvent struct{ id uuid.UUID }
+
+func (unhandledEvent) Type() string { return "ExpenseEdited" }
+
+func (e unhandledEvent) IDs() (uuid.UUID, uuid.UUID, string) { return e.id, uuid.New(), "req-1" }
+
+func (unhandledEvent) ContentHash() [32]byte { return [32]byte{} }
+
+// brokenStore fails every write, like a database that is down.
+type brokenStore struct{ memStore }
+
+func (*brokenStore) Record(context.Context, events.Decision) (bool, error) {
+	return false, errors.New("connection refused")
+}
+
+func (*brokenStore) RecordWithdrawal(context.Context, events.Withdrawal) (bool, error) {
+	return false, errors.New("connection refused")
+}
+
+// received returns audit_events_received_total by result, without zeros.
+func received(t *testing.T, reg *prometheus.Registry) map[string]float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]float64{}
+	for _, f := range families {
+		if f.GetName() != "audit_events_received_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			if v := m.GetCounter().GetValue(); v != 0 {
+				out[m.GetLabel()[0].GetValue()] = v
+			}
+		}
+	}
+	return out
+}
+
+// TestIngestUnhandledTypeIsPermanent: a type that passes Parse but has no
+// case in the handler is refused for good. 503 would make the producer retry
+// an event that can never succeed.
+func TestIngestUnhandledTypeIsPermanent(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	store := &memStore{rows: map[uuid.UUID]events.Event{}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := Deps{Store: store, Log: log, Metrics: NewMetrics(reg)}
+
+	rec := httptest.NewRecorder()
+	ingest(d, log, rec, httptest.NewRequest(http.MethodPost, "/internal/v1/events", nil), unhandledEvent{uuid.New()})
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d %s, want 422", rec.Code, rec.Body)
+	}
+	if code := problemCode(t, rec); code != "unsupported_schema_version" {
+		t.Errorf("code = %q, want unsupported_schema_version", code)
+	}
+	if len(store.rows) != 0 {
+		t.Errorf("stored %d rows, want none", len(store.rows))
+	}
+	if got := received(t, reg); len(got) != 1 || got["invalid"] != 1 {
+		t.Errorf("received counters = %v, want only invalid=1", got)
+	}
+}
+
+// TestIngestStoreFailureIsRetryable: for a type the handler knows, a store
+// failure is temporary, so the producer must try again.
+func TestIngestStoreFailureIsRetryable(t *testing.T) {
+	for _, name := range []string{"expense-decided.v1.json", "expense-withdrawn.v1.json"} {
+		t.Run(name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			internal := NewInternalRouter(Deps{
+				Store:     &brokenStore{},
+				Signature: sigauth.Verifier{Keys: map[string][]byte{"k1": key}, MaxSkew: time.Minute},
+				Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Metrics:   NewMetrics(reg),
+			})
+			body := example(t, name)
+			rec := post(internal, body, signed(body))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d %s, want 503", rec.Code, rec.Body)
+			}
+			if code := problemCode(t, rec); code != "unavailable" {
+				t.Errorf("code = %q, want unavailable", code)
+			}
+			if got := received(t, reg); len(got) != 1 || got["error"] != 1 {
+				t.Errorf("received counters = %v, want only error=1", got)
+			}
+		})
 	}
 }
 
