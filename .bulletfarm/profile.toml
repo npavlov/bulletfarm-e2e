@@ -9,9 +9,20 @@ contracts = ["contracts/**"]
 tests = ["tests/**"]
 docs = ["docs/**", "README.md"]
 deploy = ["deploy/**", "infra/**"]
+scripts = ["scripts/**", "Makefile"]
 
 [commands]
 build = 'for m in $(go list -m -f "{{.Dir}}"); do (cd "$m" && go build -o /dev/null ./...) || exit 1; done'
 test = "make test"
 lint = "make vet"
 format = "make fmt-check"
+
+[final_checks.integration]
+command = "make test-integration"
+requires = ["docker info"]
+verifies = "Migrations, constraints, grants and concurrent writes of both services against PostgreSQL"
+
+[final_checks.api-lint]
+command = "make api-lint"
+requires = ["docker info"]
+verifies = "The OpenAPI contracts of both services lint cleanly"
